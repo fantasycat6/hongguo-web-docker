@@ -1286,6 +1286,154 @@ ok(indexSource.includes("updater.commitsReadyAt") && indexSource.includes("updat
   eq(probe.commitsReadyAt, true, "新 updater 声明支持 readyAt 确认，供运行层区分旧 bootstrap");
   await fsp.rm(tmp, { recursive: true, force: true });
 }
+section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
+
+{
+  const repo = "example/hongguo-web";
+  const official = "https://github.com/" + repo;
+  const alias = official + "/releases/latest/download/update-manifest.json";
+  const prefixes = ["https://gh-proxy.com/", "https://gh-proxy.org/", "https://ghproxy.imciel.com/"];
+  const nextSource = "console.log('new');";
+  const nextBuf = Buffer.from(nextSource);
+  const gz = buildTarGz([{ path: "web/app.js", data: nextBuf }], { mtime: 1700000000 });
+  const archiveName = "hongguo-web-patch-0.17.5.tar.gz";
+  const manifestBuf = Buffer.from(JSON.stringify({
+    schema: 1, app: "hongguo-web", version: "0.17.5", releasedAt: "2026-12-16T00:00:00Z",
+    archive: { name: archiveName, sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(nextBuf).digest("hex"), size: nextBuf.length }],
+  }));
+  const archiveUrl = official + "/releases/download/v0.17.5/" + archiveName;
+  const makeApp = async (tag) => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-mirror-" + tag + "-"));
+    const root = path.join(tmp, "app");
+    fs.mkdirSync(path.join(root, "web"), { recursive: true });
+    fs.writeFileSync(path.join(root, "web", "app.js"), "console.log('old');");
+    return { tmp, root };
+  };
+  const makeUpdater = (root, fetchImpl, env = {}) => createUpdater({
+    appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env },
+  });
+
+  // 自动优选：官方网页失败、API 403。第一面镜像清单 502；第二面清单成功但归档校验失败；第三面归档成功。
+  {
+    const { tmp, root } = await makeApp("auto");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+      if (url === "https://api.github.com/repos/" + repo + "/releases/latest") return new Response("{}", { status: 403 });
+      if (url === prefixes[0] + alias) return new Response("bad gateway", { status: 502 });
+      if (url === prefixes[1] + alias) return new Response(manifestBuf, { status: 200 });
+      if (url === archiveUrl) throw new Error("official archive timeout");
+      if (url === prefixes[0] + archiveUrl) return new Response(Buffer.alloc(gz.length, 0), { status: 200 });
+      if (url === prefixes[1] + archiveUrl) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    let checked = null; let failure = null;
+    try { checked = await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "官方双线路失败后公共镜像可完成检查与应用", failure && failure.message);
+    eq(checked && checked.latest && checked.latest.version, "0.17.5", "公共镜像读取到最新版本");
+    eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), nextSource, "公共镜像归档校验通过后写入新版本");
+    ok(calls.indexOf(archiveUrl) > 0 && calls.indexOf(prefixes[0] + archiveUrl) > calls.indexOf(archiveUrl) && calls.indexOf(prefixes[1] + archiveUrl) > calls.indexOf(prefixes[0] + archiveUrl), "官方归档优先，再依次尝试公共镜像");
+    ok(calls.includes(prefixes[0] + alias) && calls.includes(prefixes[1] + alias), "清单逐个回退公共镜像");
+    eq(updater.status().job.error, "", "回退成功后任务无残留错误");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 镜像加速（未配自定义镜像）：不请求官方，直接使用内置公共镜像的 latest/download 别名。
+  {
+    const { tmp, root } = await makeApp("mirror");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === prefixes[0] + alias) return new Response(manifestBuf, { status: 200 });
+      if (url === prefixes[0] + archiveUrl) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    updater.updateSettings({ line: "mirror" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "镜像加速仅用公共镜像完成更新", failure && failure.message);
+    ok(calls.length === 2 && calls[0] === prefixes[0] + alias && calls[1] === prefixes[0] + archiveUrl, "镜像加速清单与归档均不走官方");
+    ok(updater.status().mirror && updater.status().mirrorPublic, "默认启用公共镜像并在状态中可见");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // GitHub 直连：即使官方失败也不触碰任何代理；关闭公共镜像后自动优选同样不碰代理。
+  {
+    const { tmp, root } = await makeApp("strict");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+      if (url === "https://api.github.com/repos/" + repo + "/releases/latest") return new Response("{}", { status: 403 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    updater.updateSettings({ line: "github" });
+    let error = null;
+    try { await updater.check({ force: true }); } catch (e) { error = e; }
+    ok(error && /网页线路也失败/.test(error.message) && /限流/.test(error.message), "GitHub 直连失败时保留官方双线路错误原因");
+    ok(calls.length === 2 && calls.every((url) => /^https:\/\/(github\.com|api\.github\.com)\//.test(url)), "GitHub 直连不尝试公共镜像");
+    const off = makeUpdater(root, fetchImpl, { UPDATE_PUBLIC_MIRRORS: "0" });
+    eq(off.status().mirror, false, "UPDATE_PUBLIC_MIRRORS=0 时镜像不可用");
+    calls.length = 0; error = null;
+    try { await off.check({ force: true }); } catch (e) { error = e; }
+    ok(error && !/公共镜像/.test(error.message) && calls.length === 2, "关闭公共镜像后自动优选不回退代理");
+    off.updateSettings({ line: "mirror" });
+    error = null;
+    try { await off.check({ force: true }); } catch (e) { error = e; }
+    ok(error && error.code === "UPDATE_NO_MIRROR", "关闭公共镜像且未配自定义镜像时镜像加速明确报错");
+    eq(calls.length, 2, "明确报错前不发起额外网络请求");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 自建前缀镜像：官方清单给出 tag 后优先走自定义 {tag}/{asset}，不重复拼接归档名。
+  {
+    const { tmp, root } = await makeApp("custom-tag");
+    const customArchive = "https://mirror.example/v0.17.5/" + archiveName;
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") return new Response(null, { status: 302, headers: { location: official + "/releases/tag/v0.17.5" } });
+      if (url === official + "/releases/download/v0.17.5/update-manifest.json") return new Response(manifestBuf, { status: 200 });
+      if (url === archiveUrl) throw new Error("official archive unavailable");
+      if (url === customArchive) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl, { UPDATE_MIRROR_URL: "https://mirror.example/{tag}/{asset}", UPDATE_PUBLIC_MIRRORS: "0" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "自定义 {tag}/{asset} 镜像可用", failure && failure.message);
+    ok(calls.includes(customArchive) && !calls.some((url) => prefixes.some((prefix) => url.startsWith(prefix))), "自建镜像模板只拼一次资产名且不调用公共镜像");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 自建 {url} 镜像 + 镜像加速：清单、归档都只走自建地址。
+  {
+    const { tmp, root } = await makeApp("custom-url");
+    const customAlias = "https://mirror.example/" + alias;
+    const customArchive = "https://mirror.example/" + archiveUrl;
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === customAlias) return new Response(manifestBuf, { status: 200 });
+      if (url === customArchive) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl, { UPDATE_MIRROR_URL: "https://mirror.example/{url}", UPDATE_PUBLIC_MIRRORS: "0" });
+    updater.updateSettings({ line: "mirror" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "自定义 {url} 镜像可独立完成清单与归档更新", failure && failure.message);
+    ok(calls.length === 2 && calls[0] === customAlias && calls[1] === customArchive, "镜像加速优先且仅使用自建镜像");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
 section("下载模块接线");
 
 {

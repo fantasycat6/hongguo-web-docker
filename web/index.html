@@ -232,11 +232,11 @@
       <section class="ota-card">
         <div class="ota-card-head"><h2>更新线路</h2><span class="ota-mini">自动择优</span></div>
         <div class="ota-choice" id="otaLineGroup" role="radiogroup" aria-label="更新线路">
-          <button class="ota-choice-item" type="button" data-line="auto" role="radio" aria-checked="false"><b>自动优选</b><span>优先 GitHub，失败自动尝试镜像</span></button>
-          <button class="ota-choice-item" type="button" data-line="github" role="radio" aria-checked="false"><b>GitHub 直连</b><span>只走 GitHub Releases</span></button>
-          <button class="ota-choice-item" type="button" data-line="mirror" role="radio" aria-checked="false"><b>镜像加速</b><span>只走 UPDATE_MIRROR_URL 镜像</span></button>
+          <button class="ota-choice-item" type="button" data-line="auto" role="radio" aria-checked="false"><b>自动优选</b><span>GitHub 优先，失败后回退镜像加速</span></button>
+          <button class="ota-choice-item" type="button" data-line="github" role="radio" aria-checked="false"><b>GitHub 直连</b><span>只走 GitHub 官方，不使用代理</span></button>
+          <button class="ota-choice-item" type="button" data-line="mirror" role="radio" aria-checked="false"><b>镜像加速</b><span>只走自建镜像；未配置时用内置公共镜像</span></button>
         </div>
-        <p id="otaLineNote" class="ota-hint">镜像未配置时，「镜像加速」不可用。</p>
+        <p id="otaLineNote" class="ota-hint">正在读取线路配置…</p>
       </section>
 
       <section class="ota-card">

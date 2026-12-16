@@ -213,9 +213,11 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 
 | 选项 | 行为 |
 | --- | --- |
-| 自动优选（默认） | 先访问 github.com 的 Releases 页面取最新版本（不消耗 API 配额），失败或超时再走 api.github.com；补丁下载失败时再尝试 `UPDATE_MIRROR_URL` |
-| 国内直连 | 只走 github.com / api.github.com |
-| 全球加速 | 只走 `UPDATE_MIRROR_URL`（如 ghproxy、Cloudflare R2） |
+| 自动优选（默认） | 官方优先：先访问 github.com 的 Releases 页面取最新版本（不消耗 API 配额），失败或超时再走 api.github.com。官方都不可用时不回滚到旧版，继续尝试镜像：先试带 `{url}` 的 `UPDATE_MIRROR_URL`，再依次试内置公共镜像取清单；拿到清单后下载补丁也先试官方，失败再试自建镜像与内置公共镜像。不含 `{url}` 的模板不参与取清单。 |
+| GitHub 直连 | 只走 github.com / api.github.com，绝不使用任何镜像，适合只信任官方地址的部署。 |
+| 镜像加速 | 配置了含 `{url}` 的 `UPDATE_MIRROR_URL` 时，清单与补丁只走该自建代理，不请求官方或内置公共镜像；配置的模板不含 `{url}` 时，先用官方线路取 tag 与清单，补丁只从自建镜像下载；未配置 `UPDATE_MIRROR_URL` 时，清单与补丁都只走内置公共镜像。 |
+
+内置公共镜像（v0.17.4 起，`UPDATE_PUBLIC_MIRRORS=0` 可关闭）依次为 `https://gh-proxy.com/`、`https://gh-proxy.org/`、`https://ghproxy.imciel.com/`，用于转发官方 `releases/latest/download/update-manifest.json` 与 release 归档。它们**不是官方的**，可用性不受本项目保证，也不应视为可信发布者；详见下方「OTA 信任链」。
 
 ### 自动策略
 
@@ -245,7 +247,8 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 | --- | --- | --- |
 | UPDATE_REPO | 镜像内写入的 `owner/repo` | 从 GitHub Releases 取最新补丁；置空则只认 `UPDATE_MANIFEST_URL` |
 | UPDATE_MANIFEST_URL | 空 | 直接指定 `update-manifest.json`（自建源 / 内网） |
-| UPDATE_MIRROR_URL | 空 | 加速线路：含 `{url}` 时直接替换，否则按 `base/{tag}/{asset}` 拼 |
+| UPDATE_MIRROR_URL | 空 | 自建/第三方加速线路。含 `{url}` 时把目标官方地址整段拼在其后（可代理清单与补丁）；否则按 `{tag}` / `{asset}`（或 `base/{tag}/{asset}`）替换，只用于加速补丁归档，清单仍需官方线路可达 |
+| UPDATE_PUBLIC_MIRRORS | 1 | `0` 关闭内置公共镜像，只保留官方或你配置的 `UPDATE_MIRROR_URL`；「GitHub 直连」始终只用官方 |
 | UPDATE_GITHUB_TOKEN | 空 | GitHub Token：私有仓库必需；公共仓库遇到 API 限流时也可配置以提高配额。只发给 api.github.com |
 | UPDATE_AUTO | 1 | `0` 关闭自动检查（手动检查/更新仍可用） |
 | UPDATE_CHECK_INTERVAL_MINUTES | 360 | 自动检查间隔（15–1440） |
@@ -259,14 +262,16 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 **更新时报 `EROFS: read-only file system, copyfile ... -> '/app/server/xxx.ota-*'`**
 容器绕过了镜像默认的启动命令 `node server/start.mjs`（常见于旧 compose 里的 `command:` 或 NAS 的「执行命令」），OTA 拿不到可写运行层，补丁就会写到只读的 `/app` 并失败。v0.15.2 起 `server/index.mjs` 检测到这种直接启动会自动转交 `start.mjs`，拉取新镜像即可；自定义启动命令时请保持镜像默认 `CMD`，不要覆盖。
 
-**检查更新 / 应用更新失败：`下载失败：HTTP 403`**
-GitHub 未认证 API 按出口 IP 限 60 次/小时，家用宽带 / NAS 常在共享出口 IP 上被别的用户打满。v0.16.2 起检查更新优先读 github.com 的 Releases 页面（302 取最新 tag，不消耗 API 配额），一般不会再触发；如果仍失败，说明网页线路也不通，可设置 `UPDATE_GITHUB_TOKEN`（公共仓库也可用，仅用于提高 api.github.com 配额）或配置 `UPDATE_MIRROR_URL` 走镜像线路。0.16.1 及更早版本没有网页线路，需要先 `docker compose pull && up -d` 升级一次。
+**检查更新 / 应用更新失败：`下载失败：HTTP 403`，或 `网页线路也失败：下载失败：fetch failed`**
+GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配额、优先取 Releases 页面的网页线路，github.com 或 release 资产也可能被当前网络出口拦截/超时。v0.17.4 起「自动优选」在官方网页与 API 都失败后，会依次尝试带 `{url}` 的自建镜像与内置公共镜像读取清单、下载补丁；也可以直接选「镜像加速」。若仍失败，可换时段重试、设置 `UPDATE_GITHUB_TOKEN` 提高 GitHub API 配额，或把 `UPDATE_MIRROR_URL` 指向你信任且支持 `{url}` 的加速服务。
+
+**旧版本（v0.15.0–v0.17.3）没有内置公共镜像。** 更新器属于引导层，不随 OTA 补丁下发，所以旧镜像仅靠点击 OTA 无法获得此修复；请先拉取一次新镜像（`docker compose pull && docker compose up -d`，NAS 用对应的「拉取镜像并重建容器」）。旧版暂时无法重建容器时，可配置 `UPDATE_GITHUB_TOKEN` 让 API 兜底通过（v0.16.2+ 才有 API 兜底，v0.15.x 请直接换新镜像）。
 
 ### 边界
 
 - 只热更 `web/` 与 `server/` 运行代码，**不更新镜像、Node、ffmpeg、原生依赖或 `package.json`**；这类变更仍要发新镜像。
-- 引导层（`server/updater.mjs`、`server/start.mjs`）不可热更，保证任何坏补丁都能启动并回滚。
-- 补丁不做代码签名，信任链是 HTTPS + GitHub Release + SHA-256；请只指向你信任的仓库或清单地址。
+- 引导层（`server/updater.mjs`、`server/start.mjs`）不可热更，保证任何坏补丁都能启动并回滚；更新器自身的修复只能通过拉取新镜像交付，不能靠 OTA 修改旧镜像。
+- 补丁不做代码签名；完整性校验不能证明发布者身份。官方 GitHub 优先，官方失败后的公共镜像回退属于可用性兜底，不是可信签名通道；严格部署请选「GitHub 直连」或 `UPDATE_PUBLIC_MIRRORS=0`。
 - 应用补丁后必须重启进程才会生效；`/health` 的 `update.available` 可用于外部监控。
 
 ## 配置
@@ -618,7 +623,7 @@ hongguo-web/
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（330 断言）
+│  ├─ selftest.mjs                  # 离线自测（503 断言）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -635,7 +640,7 @@ hongguo-web/
 - **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网；确有需要再分别打开 `ALLOW_PRIVATE_MEDIA` / `ALLOW_PRIVATE_FETCH`。
 - **JS 源沙箱**：每源独立 worker_threads，有内存与超时限制，拿不到 Node API；但源代码仍由你导入，请只安装可信来源。
 - **容器加固**：官方 compose 默认 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root。
-- **OTA 信任链**：热更新补丁来自 `UPDATE_REPO` / `UPDATE_MANIFEST_URL` 指定的 HTTPS 地址，白名单 + SHA-256 + 语法校验，但不做代码签名；公网部署请只用自己可控的仓库，勿把 `UPDATE_MIRROR_URL` 指向不可信代理。
+- **OTA 信任链**：热更新不做代码签名；完整性依赖清单与归档 SHA-256、文件白名单和语法校验，它们不能证明发布者身份。默认官方 GitHub 优先；自动优选在官方线路都失败后会回退到内置第三方公共加速（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com），这些代理能看到访问目标，也能替换清单（后续校验只能保证与代理给的清单一致）。只允许官方直连请选「GitHub 直连」或设 `UPDATE_PUBLIC_MIRRORS=0`；`UPDATE_MIRROR_URL` 与 `UPDATE_MANIFEST_URL` 只应指向你信任的地址。
 
 ## 已知限制
 
@@ -657,11 +662,13 @@ hongguo-web/
 - **源自动更新**：只对 HTTPS 上游的用户 JS 源生效；内置源随镜像升级，不参与自动更新。
 - **OTA 不覆盖镜像**：只更新 web/server 运行代码；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
 - **OTA 需要重启**：应用补丁后进程必须重启才生效；默认 20 秒确认窗口内再次重启不会丢补丁，只有新版本进程在监听成功前就启动失败，才会在下次启动自动回滚。
+- **OTA 下载线路**：官方网页与 API 都可能被出口 IP 限制；公共镜像依赖第三方服务可用性，可能临时超时或限流。内置兜底只存在于 v0.17.4 及之后的更新器代码，旧版本首次升级需先拉新镜像或配置可用线路。
 
 ## 版本说明
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.17.4**：修复 GitHub 官方线路被限流/网络不通时 OTA 无法下载的问题。官方网页与 API 都失败后，「自动优选」不再直接放弃，而是依次尝试内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）获取更新清单，再下载补丁并照常校验大小、SHA-256 与文件白名单；也可显式选择「镜像加速」。支持用 `UPDATE_MIRROR_URL` 的 `{url}` 模板优先走自建代理，`UPDATE_PUBLIC_MIRRORS=0` 可关闭内置公共镜像，「GitHub 直连」始终只走官方且不会回退代理。修复自定义模板含 `{asset}` 时资产名被重复拼接的问题；403/429 提示只在 api.github.com 时误报为 GitHub 限流。公共代理不在本项目控制之下，可能替换清单，严格要求官方来源的部署请保持直连；旧镜像不含新更新器，首次需拉取本镜像。selftest 503 assertions。
 - **v0.17.3**：修复 OTA 更新成功后在健康确认窗口内再次重启（NAS 看门狗/编排器拉起、手动重启等）被误判为启动失败、自动回滚到补丁前版本（0.15.0 镜像上即每次都要重新从 0.15.0 更新）的问题。补丁进程监听成功后立即持久化 `readyAt`；观察窗口内再次启动时直接确认上一条补丁生效，不再回滚；只有补丁进程在监听成功前崩溃退出才还原备份。该修复兼容旧镜像的引导层：运行层监听成功后若发现引导仍是不支持 `readyAt` 的旧版，会调用旧版公开的 `markHealthy()` 立即确认生效，并在监听后强制复查一次清除旧版残留的“可更新同一版本”提示，所以从旧镜像经 OTA 升级到本版也能一次修复（无需先重新拉镜像）；重新拉取 v0.17.3 镜像后则由新引导持久化 `readyAt`。同时修正生效/回滚/恢复出厂后更新可用状态未重算：已是最新版本时不再提示可更新，回滚后又能正常检测到新版。selftest 484 assertions。
 - **v0.17.2**：修复整站口令下刷新页面又要求输入、多个标签页要分别输入的问题（#26 #29）。页面访问口令会同步写入仅用于页面文档的 `hg_access` Cookie（`SameSite=Lax`，HTTPS 下加 `Secure`），刷新、新开标签页或重启浏览器后保持登录；`/api/*` 仍不认 Cookie，只认 `Authorization: Bearer` 或 `?at=`，清除或更换口令时同步删除/更新 Cookie。停在登录页的其它标签页会在口令登录成功后切回时自动重载进入，无需重复输入。升级后首次访问需重新输入一次口令以写入 Cookie。selftest 417 assertions。
 - **v0.17.1**：修复 v0.17.0 整站口令的回归——升级后页面无样式、一直卡在「加载中」（#23）。登录页提交口令只给文档带上 `?at=`，`style.css` / `app.js` 这些子请求并不带，旧实现一律 401，于是浏览器拿到一张没有样式、脚本也没加载的裸 HTML。现在公开静态资源（`.css`、`.js`、`.mjs`、`.map`、图标、字体、`.webmanifest`）不设口令，且不匹配 `/api/`，`index.html` 与数据接口仍要口令，口令错误提示与 IP 限流不变。selftest 408 assertions。

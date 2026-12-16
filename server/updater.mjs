@@ -15,11 +15,19 @@ import { fileURLToPath } from "node:url";
 //   1) 默认不自动更新（mode=notify），只有显式选择 idle/realtime 才会自动应用；
 //   2) 补丁只能改 web/ 与 server/ 下的运行时代码，绝不碰 package.json / node_modules / data；
 //   3) updater.mjs 与 start.mjs 自身不参与热更新——它们负责回滚，坏了就没有恢复手段；
-//   4) 清单只信任 HTTPS 下载 + SHA-256，不做代码签名；镜像源可换，但校验和必须一致。
+//   4) 不做代码签名；官方线路优先，失败后可回退公共 GitHub 加速镜像（第三方仅转发，可关闭），
+//      清单与归档的校验和、路径、语法检查始终必须一致。
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, "..");
 const MANIFEST_NAME = "update-manifest.json";
+// 仅转发官方 GitHub Release 资产的公共加速前缀。第三方仍能看到访问目标，且能替换清单内容，
+// 因此官方线路优先、github 模式完全禁用；可用 UPDATE_PUBLIC_MIRRORS=0 关闭这些兜底线路。
+const PUBLIC_UPDATE_MIRROR_PREFIXES = [
+  "https://gh-proxy.com/",
+  "https://gh-proxy.org/",
+  "https://ghproxy.imciel.com/",
+];
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
@@ -366,6 +374,7 @@ export function createUpdater(options = {}) {
   const repo = String(env.UPDATE_REPO || "").trim();
   const manifestUrl = String(env.UPDATE_MANIFEST_URL || "").trim();
   const mirrorUrl = String(env.UPDATE_MIRROR_URL || "").trim();
+  const publicMirrorsEnabled = String(env.UPDATE_PUBLIC_MIRRORS || "1").trim() !== "0";
   const githubToken = String(env.UPDATE_GITHUB_TOKEN || "").trim();
   const autoEnabled = String(env.UPDATE_AUTO || "1") !== "0";
   const factoryDir = path.resolve(env.UPDATE_FACTORY_DIR || path.join(updatesDir, "factory"));
@@ -475,7 +484,9 @@ export function createUpdater(options = {}) {
       job: { ...job },
       safe: safe(),
       lastBoot,
-      mirror: Boolean(mirrorUrl),
+      mirror: Boolean(mirrorUrl) || publicMirrorsEnabled,
+      mirrorCustom: Boolean(mirrorUrl),
+      mirrorPublic: publicMirrorsEnabled,
       factoryReady: fs.existsSync(path.join(factoryDir, "web", "index.html")),
     };
   }
@@ -494,8 +505,10 @@ export function createUpdater(options = {}) {
   async function fetchBuffer(url, maxBytes = MAX_MANIFEST_BYTES, timeoutMs = 20000) {
     if (typeof fetchImpl !== "function") throw err("UPDATE_DOWNLOAD", "当前 Node 不支持 fetch");
     const headers = { "user-agent": "hongguo-web-updater/1", accept: "*/*" };
+    let hostname = "";
     try {
-      if (githubToken && new URL(url).hostname === "api.github.com") headers.authorization = "Bearer " + githubToken;
+      hostname = new URL(url).hostname;
+      if (githubToken && hostname === "api.github.com") headers.authorization = "Bearer " + githubToken;
     } catch { /* 非 URL 交给 fetch 报错 */ }
     let res;
     try {
@@ -505,7 +518,9 @@ export function createUpdater(options = {}) {
     }
     if (!res || !res.ok) {
       const code = res && res.status;
-      const hint = code === 403 || code === 429 ? "（GitHub 接口限流，可稍后重试或配置 UPDATE_GITHUB_TOKEN）" : "";
+      const hint = code === 403 || code === 429
+        ? (hostname === "api.github.com" ? "（GitHub 接口限流，可稍后重试或配置 UPDATE_GITHUB_TOKEN）" : "（请求被拒绝或限流，可稍后重试）")
+        : "";
       throw err("UPDATE_DOWNLOAD", "下载失败：HTTP " + code + hint);
     }
     const length = Number(res.headers && res.headers.get && res.headers.get("content-length"));
@@ -515,19 +530,31 @@ export function createUpdater(options = {}) {
     return buf;
   }
 
+  // UPDATE_MIRROR_URL 兼容三种写法：{url} 替换完整官方地址；含 {tag}/{asset} 的模板；或纯前缀。
+  function fillMirrorTemplate(template, officialUrl, tag, assetName) {
+    if (template.includes("{url}")) return template.replaceAll("{url}", officialUrl);
+    let base = template.replace(/\/+$/, "");
+    const hasAsset = base.includes("{asset}");
+    if (base.includes("{tag}")) base = base.replaceAll("{tag}", encodeURIComponent(tag || "latest"));
+    if (hasAsset) base = base.replaceAll("{asset}", encodeURIComponent(assetName));
+    return hasAsset ? base : base + "/" + encodeURIComponent(assetName);
+  }
+  function officialArchiveBase(tag) {
+    return "https://github.com/" + repo + "/releases/download/" + encodeURIComponent(tag) + "/";
+  }
   function archiveCandidates(primary, tag, manifest) {
     const out = [];
-    if (primary) out.push({ url: primary, kind: "github" });
+    if (primary) out.push({ url: primary, kind: "github", source: "github" });
     if (mirrorUrl) {
-      let url = "";
-      if (mirrorUrl.includes("{url}")) url = mirrorUrl.replaceAll("{url}", primary);
-      else {
-        let base = mirrorUrl.replace(/\/+$/, "");
-        if (base.includes("{tag}")) base = base.replaceAll("{tag}", encodeURIComponent(tag || manifest.version));
-        if (base.includes("{asset}")) base = base.replaceAll("{asset}", encodeURIComponent(manifest.archive.name));
-        url = base + "/" + encodeURIComponent(manifest.archive.name);
+      out.push({ url: fillMirrorTemplate(mirrorUrl, primary, tag, manifest.archive.name), kind: "mirror", source: "custom" });
+    }
+    // 只代理本仓库的官方 Release 资产：自定义 UPDATE_MANIFEST_URL 不会被发给公共镜像。
+    const officialRelease = "https://github.com/" + repo + "/releases/download/";
+    const publicAllowed = publicMirrorsEnabled && !(settings.line === "mirror" && mirrorUrl);
+    if (publicAllowed && repo && typeof primary === "string" && primary.startsWith(officialRelease)) {
+      for (const prefix of PUBLIC_UPDATE_MIRROR_PREFIXES) {
+        out.push({ url: prefix + primary, kind: "mirror", source: "builtin", mirror: prefix.replace(/^https:\/\/|\/$/g, "") });
       }
-      if (url) out.push({ url, kind: "mirror" });
     }
     const seen = new Set();
     return out.filter((x) => {
@@ -576,37 +603,52 @@ export function createUpdater(options = {}) {
     };
   }
 
-  async function resolveRelease() {
-    if (manifestUrl) {
-      const raw = await fetchBuffer(manifestUrl);
-      let json;
-      try { json = JSON.parse(raw.toString("utf8")); }
-      catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-      const manifest = validateManifest(json);
-      const base = new URL(manifestUrl);
-      const archiveUrl = manifest.archive.url
-        ? new URL(manifest.archive.url, base).href
-        : new URL(manifest.archive.name, base).href;
-      const tag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
-      return { manifest, tag, publishedAt: manifest.releasedAt, htmlUrl: manifest.htmlUrl, archiveUrls: archiveCandidates(archiveUrl, tag, manifest), manifestUrl };
+  function publicMirrorTargets() {
+    return PUBLIC_UPDATE_MIRROR_PREFIXES.map((prefix) => ({
+      template: prefix + "{url}",
+      name: prefix.replace(/^https:\/\/|\/$/g, ""),
+      custom: false,
+    }));
+  }
+
+  // 镜像不能给出官方 tag，因此直接走 GitHub 的 latest/download/<asset> 别名（会重定向到当前正式版）。
+  // 返回的归档地址仍以官方 github.com 为主，校验和、白名单与语法检查全部照旧。
+  async function resolveReleaseViaMirrorAliases(targets, mode) {
+    const alias = "https://github.com/" + repo + "/releases/latest/download/" + MANIFEST_NAME;
+    const failures = [];
+    for (const target of targets) {
+      const url = target.template.replaceAll("{url}", alias);
+      try {
+        log("mirror_manifest_start", { mirror: target.name, mode });
+        const raw = await fetchBuffer(url, MAX_MANIFEST_BYTES, target.custom ? 20000 : 12000);
+        let json;
+        try { json = JSON.parse(raw.toString("utf8")); }
+        catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
+        const manifest = validateManifest(json);
+        const tag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
+        const archiveUrl = officialArchiveBase(tag) + encodeURIComponent(manifest.archive.name);
+        log("release_resolved", { via: target.custom ? "custom_mirror" : "public_mirror", mirror: target.name, tag });
+        return {
+          manifest,
+          tag,
+          publishedAt: manifest.releasedAt || "",
+          htmlUrl: "https://github.com/" + repo + "/releases/tag/" + encodeURIComponent(tag),
+          archiveUrls: archiveCandidates(archiveUrl, tag, manifest),
+          manifestUrl: url,
+        };
+      } catch (error) {
+        const message = String(error && error.message || error);
+        failures.push(target.name + "：" + message);
+        log("mirror_manifest_failed", { mirror: target.name, mode, message: message.slice(0, 200) });
+      }
     }
-    if (!repo) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
-    let webError = null;
-    try {
-      const viaWeb = await resolveReleaseViaWeb();
-      log("release_resolved", { via: "web", tag: viaWeb.tag });
-      return viaWeb;
-    } catch (error) {
-      webError = error;
-      log("release_web_failed", { message: String(error.message || error).slice(0, 200) });
-    }
+    const prefix = mode === "mirror" ? "镜像线路失败：" : "公共镜像也失败：";
+    throw err("UPDATE_DOWNLOAD", prefix + failures.join("；"));
+  }
+
+  async function resolveReleaseViaApi() {
     const apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
-    let raw;
-    try {
-      raw = await fetchBuffer(apiUrl, MAX_MANIFEST_BYTES, 25000);
-    } catch (error) {
-      throw err("UPDATE_DOWNLOAD", String(error.message || error) + "；网页线路也失败：" + String(webError.message || webError).slice(0, 160), error);
-    }
+    const raw = await fetchBuffer(apiUrl, MAX_MANIFEST_BYTES, 25000);
     let releaseJson;
     try { releaseJson = JSON.parse(raw.toString("utf8")); }
     catch (error) { throw err("UPDATE_DOWNLOAD", "GitHub Release 响应不是合法 JSON", error); }
@@ -631,6 +673,49 @@ export function createUpdater(options = {}) {
     };
   }
 
+  async function resolveRelease() {
+    if (manifestUrl) {
+      const raw = await fetchBuffer(manifestUrl);
+      let json;
+      try { json = JSON.parse(raw.toString("utf8")); }
+      catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
+      const manifest = validateManifest(json);
+      const base = new URL(manifestUrl);
+      const archiveUrl = manifest.archive.url
+        ? new URL(manifest.archive.url, base).href
+        : new URL(manifest.archive.name, base).href;
+      const tag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
+      return { manifest, tag, publishedAt: manifest.releasedAt, htmlUrl: manifest.htmlUrl, archiveUrls: archiveCandidates(archiveUrl, tag, manifest), manifestUrl };
+    }
+    if (!repo) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+    if (settings.line === "mirror") {
+      const custom = mirrorUrl.includes("{url}") ? [{ template: mirrorUrl, name: "UPDATE_MIRROR_URL", custom: true }] : [];
+      const targets = custom.length ? custom : (publicMirrorsEnabled ? publicMirrorTargets() : []);
+      if (targets.length) return await resolveReleaseViaMirrorAliases(targets, "mirror");
+      if (!mirrorUrl) throw err("UPDATE_NO_MIRROR", "镜像加速已关闭：请配置 UPDATE_MIRROR_URL 或开启 UPDATE_PUBLIC_MIRRORS");
+      // 兼容只写前缀或 {tag}/{asset} 的旧自定义镜像：仍需从官方页面取得 tag 后再从镜像下载。
+    }
+    let webError = null;
+    try {
+      const viaWeb = await resolveReleaseViaWeb();
+      log("release_resolved", { via: "web", tag: viaWeb.tag });
+      return viaWeb;
+    } catch (error) {
+      webError = error;
+      log("release_web_failed", { message: String(error.message || error).slice(0, 200) });
+    }
+    let apiError = null;
+    try { return await resolveReleaseViaApi(); }
+    catch (error) { apiError = error; }
+    const officialError = String(apiError.message || apiError) + "；网页线路也失败：" + String(webError.message || webError).slice(0, 160);
+    const customFallback = mirrorUrl.includes("{url}") ? [{ template: mirrorUrl, name: "UPDATE_MIRROR_URL", custom: true }] : [];
+    if (settings.line === "auto" && (publicMirrorsEnabled || customFallback.length)) {
+      const targets = customFallback.concat(publicMirrorsEnabled ? publicMirrorTargets() : []);
+      try { return await resolveReleaseViaMirrorAliases(targets, "auto"); }
+      catch (mirrorError) { throw err("UPDATE_DOWNLOAD", officialError + "；" + String(mirrorError.message || mirrorError), apiError); }
+    }
+    throw err("UPDATE_DOWNLOAD", officialError, apiError);
+  }
   async function check(opts = {}) {
     if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
     if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");

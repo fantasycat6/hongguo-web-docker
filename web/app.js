@@ -1436,10 +1436,19 @@
     otaRenderChoices('otaLineGroup', 'data-line', st.line);
     var mirrorBtn = document.querySelector('#otaLineGroup [data-line="mirror"]');
     if (mirrorBtn) {
-      mirrorBtn.disabled = !st.mirror;
-      mirrorBtn.title = st.mirror ? '' : '服务端未配置 UPDATE_MIRROR_URL';
+      var mirrorUsable = !!(st.mirrorCustom || st.mirrorPublic || st.mirror);
+      mirrorBtn.disabled = !mirrorUsable;
+      mirrorBtn.title = mirrorUsable ? '' : '服务端未配置 UPDATE_MIRROR_URL，且关闭了内置公共镜像';
     }
-    $('otaLineNote').textContent = st.mirror ? '镜像已配置；自动优选会先走 GitHub，失败后尝试镜像。' : '镜像未配置时，「镜像加速」不可用。';
+    if (st.mirrorCustom) {
+      $('otaLineNote').textContent = st.mirrorPublic
+        ? '已配置自建镜像；含 {url} 时镜像加速可只走自建。不含 {url} 的模板只加速补丁下载，清单仍需官方可达；自动优选会先走 GitHub，失败后尝试自建镜像与内置公共镜像。'
+        : '已配置自建镜像；不含 {url} 的模板只加速补丁下载，清单仍需官方可达。自动优选会先走 GitHub，失败后尝试自建镜像。';
+    } else if (st.mirrorPublic) {
+      $('otaLineNote').textContent = '未配置自建镜像；「镜像加速」只走内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）。自动优选仅在 GitHub 失败后尝试它们。';
+    } else {
+      $('otaLineNote').textContent = '镜像未配置且内置公共镜像已关闭，「镜像加速」不可用。';
+    }
     var interval = $('otaInterval');
     if (interval) {
       var want = String(st.checkIntervalMinutes || 360);
@@ -1481,7 +1490,7 @@
     } else if (latest && latest.available) {
       otaSetNotice('发现新版本 v' + latest.version + '。应用会重启服务，通常中断数秒。');
     } else if (st.lastError) {
-      otaSetNotice('检查更新失败：' + st.lastError + '。可切换到镜像线路后重试。', 'warn');
+      otaSetNotice('检查更新失败：' + st.lastError + '。可重试、改用镜像线路，或设置 UPDATE_GITHUB_TOKEN 提高 GitHub 配额。', 'warn');
     } else {
       otaSetNotice('');
     }
