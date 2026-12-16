@@ -122,6 +122,17 @@
       if (changed) history.replaceState(history.state, '', u.pathname + u.search + u.hash);
     } catch (e) {}
   }
+  // 服务端整站口令（issue #26/#29）：页面刷新/新标签页导航带不上 Authorization 头，
+  // 口令只存 localStorage 时服务端只看到「没口令」，每次刷新都会退回登录页。
+  // 这里同步写一份 cookie 供「页面文档」鉴权；接口仍只认 Authorization 头。清除口令时一起删。
+  var ACCESS_COOKIE = 'hg_access';
+  function syncAccessCookie(v) {
+    try {
+      var secure = location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie = ACCESS_COOKIE + '=' + (v ? encodeURIComponent(v) : '') +
+        '; Path=/; Max-Age=' + (v ? 31536000 : 0) + '; SameSite=Lax' + secure;
+    } catch (e) {}
+  }
   function readToken() {
     if (tokenCache !== null) return tokenCache;
     var qs = new URLSearchParams(location.search);
@@ -129,10 +140,13 @@
     if (fromQuery) {
       tokenCache = fromQuery;
       try { localStorage.setItem(TOKEN_KEY, fromQuery); } catch (e) {}
+      syncAccessCookie(fromQuery);
       stripTokenFromUrl();
       return tokenCache;
     }
     try { tokenCache = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { tokenCache = ''; }
+    // 每次整页加载都续期并修复缺失的 cookie（比如用户只清了站点数据的一部分）。
+    if (tokenCache) syncAccessCookie(tokenCache);
     return tokenCache;
   }
   // 给同源的媒体/流地址补上访问口令：<video>/<img>/hls.js 无法自定义请求头，只能走查询参数。
@@ -151,6 +165,7 @@
       if (tokenCache) localStorage.setItem(TOKEN_KEY, tokenCache);
       else localStorage.removeItem(TOKEN_KEY);
     } catch (e) {}
+    syncAccessCookie(tokenCache);
   }
   function clearAccessToken() { setAccessToken(''); }
   function headers(extra) {

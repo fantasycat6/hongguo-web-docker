@@ -1476,6 +1476,27 @@ section("访问口令保护整站（issue #19）");
     const headerPage = await fetch(base + "/", { headers: { authorization: "Bearer s3cret" } });
     await headerPage.text();
     eq(headerPage.status, 200, "带 Authorization 头同样通过整站口令");
+
+    // issue #26/#29：整页导航带不上 Authorization 头，靠前端同步的 cookie 记住口令，
+    // 刷新/新标签页才不会被踢回登录页；API 仍不认 cookie。
+    const cookiePage = await fetch(base + "/", { headers: { cookie: "hg_access=s3cret" } });
+    const cookieHtml = await cookiePage.text();
+    eq(cookiePage.status, 200, "带前端同步的访问 cookie 刷新页面仍是 200");
+    ok(cookieHtml.includes("app.js"), "带 cookie 直接拿到应用壳（刷新不用再输口令）");
+    const cookieIndex = await fetch(base + "/index.html", { headers: { cookie: "hg_access=s3cret" } });
+    await cookieIndex.text();
+    eq(cookieIndex.status, 200, "index.html 同样认访问 cookie");
+    const cookieApi = await fetch(base + "/api/metrics", { headers: { cookie: "hg_access=s3cret" } });
+    const cookieApiBody = await cookieApi.json();
+    eq(cookieApi.status, 401, "API 不认 cookie，仍必须带 Authorization 或 ?at=");
+    eq(cookieApiBody.code, "TOKEN_REQUIRED", "只带 cookie 调接口仍是 TOKEN_REQUIRED");
+    const badCookie = await fetch(base + "/", { headers: { cookie: "hg_access=wrong" } });
+    const badCookieHtml = await badCookie.text();
+    eq(badCookie.status, 401, "错误的访问 cookie 仍被拦下");
+    ok(badCookieHtml.includes("visibilitychange"), "登录页会在其它标签页登录后自动探测并恢复");
+    const gateAppSrc = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+    ok(gateAppSrc.includes("syncAccessCookie(fromQuery)"), "app.js 读取 ?at= 口令后写入访问 cookie");
+    ok(gateAppSrc.includes("syncAccessCookie(tokenCache)"), "app.js 设置/清除口令时同步更新 cookie");
   } finally {
     await new Promise((resolve) => gateServer.close(resolve));
   }
