@@ -1475,7 +1475,7 @@
     } else if (job.phase === 'error') {
       otaSetNotice('上次更新失败：' + (job.error || st.lastError || '未知错误') + '。文件已按备份还原，可重试或换线路。', 'err');
     } else if (st.pending) {
-      otaSetNotice('补丁 v' + st.pending.version + ' 已写入，等待重启确认。服务重启后 20 秒内健康即自动生效，否则下次启动回滚。');
+      otaSetNotice('补丁 v' + st.pending.version + ' 已写入，等待重启确认。服务重启并监听成功约 20 秒后记为生效；期间再次重启不会回滚，只有启动失败才会自动还原。');
     } else if (st.restartRequired) {
       otaSetNotice('补丁已写入，但当前禁用了自动重启（UPDATE_RESTART=0）。请手动重启容器或进程使更新生效。', 'warn');
     } else if (latest && latest.available) {

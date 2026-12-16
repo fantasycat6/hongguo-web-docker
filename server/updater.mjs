@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // 轻量 OTA（应用级热更新）：
 //   - 镜像里带一份只读出厂基线（/app/.factory），发布时把 web/ 与 server/ 打成 tar.gz 补丁；
 //   - 客户端只下载补丁包，校验 SHA-256 后覆盖运行目录，重启进程生效；
-//   - 重启后 20 秒内没确认健康就自动回滚到补丁前文件；
+//   - 重启后先确认新进程能监听成功；观察窗口内再次重启不消耗回滚机会，只有监听前崩溃才回滚；
 //   - 出厂恢复 = 用 .factory 覆盖回来，不依赖网络。
 //
 // 设计约束：
@@ -432,12 +432,22 @@ export function createUpdater(options = {}) {
   }
   function isBusy() { return ["preparing", "downloading", "verifying", "applying", "restarting"].includes(job.phase); }
   function setJob(patch) { job = { ...job, ...patch }; }
+  // 是否真有比当前生效版本更新的补丁：不能只看上次检查时写下的 available，
+  // 生效/回滚/恢复出厂都会改变当前版本，旧标志会把同一版本当成可更新，或让回滚后检测不到新版。
+  function latestAvailable() {
+    const l = state.lastCheck && state.lastCheck.latest;
+    return Boolean(l && l.version && isNewer(l.version, effectiveVersion()));
+  }
+  function syncAvailability() {
+    const l = state.lastCheck && state.lastCheck.latest;
+    if (l) l.available = Boolean(l.version && isNewer(l.version, effectiveVersion()));
+  }
   function publicLatest() {
     const l = state.lastCheck && state.lastCheck.latest;
     if (!l) return null;
     return {
       version: l.version || "",
-      available: Boolean(l.available),
+      available: latestAvailable(),
       publishedAt: l.publishedAt || "",
       notes: l.notes || "",
       size: Number(l.size || 0) || 0,
@@ -779,10 +789,10 @@ export function createUpdater(options = {}) {
     if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
     try {
       // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
-      if (!release || !(state.lastCheck && state.lastCheck.latest && state.lastCheck.latest.available)) await check({ force: true });
+      if (!release || !latestAvailable()) await check({ force: true });
       setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
       const found = release;
-      if (!found || !(state.lastCheck && state.lastCheck.latest && state.lastCheck.latest.available)) {
+      if (!found || !latestAvailable()) {
         throw err("UPDATE_NO_UPDATE", "当前已是最新版本");
       }
       const manifest = found.manifest;
@@ -885,6 +895,7 @@ export function createUpdater(options = {}) {
         else removeQuiet(target);
       }
       state.applied.pop();
+      syncAvailability();
       saveState();
       log("rollback_ok", { version: last.version });
       scheduleRestart("rollback");
@@ -912,6 +923,7 @@ export function createUpdater(options = {}) {
         else removeQuiet(target);
       }
       state.applied = [];
+      syncAvailability();
       saveState();
       clearPending();
       restartRequired = true;
@@ -937,6 +949,7 @@ export function createUpdater(options = {}) {
       sha256: done.sha256 || "",
     };
     state.applied.push(entry);
+    syncAvailability();
     saveState();
     clearPending();
     restartRequired = false;
@@ -957,6 +970,21 @@ export function createUpdater(options = {}) {
     }
     const boots = Number(boot.boots || 0);
     if (boots >= 1) {
+      // 上一次补丁进程已经成功监听：观察窗口内被再次重启（看门狗、编排器、手动重启）
+      // 不是启动失败。直接把这次补丁记为生效，否则每次重启都会回滚到补丁前的旧版本。
+      if (boot.readyAt) {
+        log("boot_already_ready", { version: boot.version, boots });
+        pending = boot;
+        try {
+          markHealthy();
+          preflighted = true;
+          return { pending: false, version: boot.version };
+        } catch (error) {
+          log("healthy_failed", { message: String(error.message || error) });
+          preflighted = true;
+          return { pending: true, version: boot.version, error: String(error.message || error) };
+        }
+      }
       log("boot_failed_rollback", { version: boot.version, boots });
       try {
         restorePending(boot);
@@ -986,6 +1014,17 @@ export function createUpdater(options = {}) {
       throw err("UPDATE_NOT_READY", "updater 未执行 preflight");
     }
     if (pending) {
+      // 必须先落盘“已监听成功”，再开始观察计时：此后无论进程何时退出/被重启，下次启动都
+      // 只会确认生效而不会回滚；只有从未到达这里的启动失败才保留 boots 计数供回滚判定。
+      if (!pending.readyAt) {
+        pending.readyAt = now();
+        try {
+          savePending(pending);
+          log("boot_ready", { version: pending.version, boots: Number(pending.boots || 0) });
+        } catch (error) {
+          log("boot_ready_save_failed", { message: String(error.message || error) });
+        }
+      }
       if (healthyTimer) clearTimeout(healthyTimer);
       healthyTimer = setTimeout(() => {
         try { markHealthy(); } catch (error) { log("healthy_failed", { message: String(error.message || error) }); }
@@ -1000,7 +1039,7 @@ export function createUpdater(options = {}) {
     const due = !lastAt || now() - lastAt >= settings.checkIntervalMinutes * 60 * 1000;
     if (!due) return;
     try { await check({ force: false }); } catch (error) { log("auto_check_failed", { message: String(error.message || error) }); return; }
-    const available = Boolean(state.lastCheck && state.lastCheck.latest && state.lastCheck.latest.available);
+    const available = latestAvailable();
     if (!available) return;
     if (settings.mode === "notify" || settings.mode === "off") return;
     const info = safe();
@@ -1055,6 +1094,8 @@ export function createUpdater(options = {}) {
     setRestartHandler,
     setSafeHandler,
     effectiveVersion,
+    // 新引导会持久化 readyAt 并在观察窗口结束后记为生效；旧版 updater 没有这个能力标记。
+    commitsReadyAt: true,
     getSettings: () => ({ ...settings }),
     get job() { return { ...job }; },
   };
