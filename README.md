@@ -204,7 +204,7 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 
 - **运行层**：容器根文件系统是只读的。补丁不写 `/app`，而是写 `DATA_DIR/runtime`；启动时由 `server/start.mjs` 用镜像内 `/app/.factory` 的出厂基线物化运行层，再从运行层加载 `server/index.mjs`。
 - **补丁内容**：`web/` 与 `server/` 下的运行文件（`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，几十万字节，天然可重复应用。
-- **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。
+- **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；默认要求 manifest 带内置公钥验证通过的 Ed25519 发布者签名（签名覆盖除 `signature` 外的全部字段），然后才信任清单里的摘要；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。仅自建源可显式设 `UPDATE_ALLOW_UNSIGNED=1` 关闭验签，不应在公网部署使用。
 - **回滚**：应用前备份被覆盖文件并写 `pending`；补丁进程监听成功后立即在 `pending.json` 记下 `readyAt`，观察窗口（默认 20 秒）到期记为生效。观察窗口内被看门狗、编排器或手动再次重启只确认生效、不回滚；只有补丁进程在监听成功前就崩溃退出，下次启动才自动恢复备份。也可在设置页手动「回滚到上一版本」。
 - **镜像升级**：`docker compose pull && up -d` 后出厂指纹变化，运行层自动重建，旧补丁丢弃，不会盖住新镜像。
 - **安全闸门**：自动应用只在 0 路播放、0 个转码、0 个 HLS 任务时进行；重启前也会再确认一次，避免打断正在看剧的人。
@@ -213,11 +213,11 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 
 | 选项 | 行为 |
 | --- | --- |
-| 自动优选（默认） | 官方优先：先访问 github.com 的 Releases 页面取最新版本（不消耗 API 配额），失败或超时再走 api.github.com。官方都不可用时不回滚到旧版，继续尝试镜像：先试带 `{url}` 的 `UPDATE_MIRROR_URL`，再依次试内置公共镜像取清单；拿到清单后下载补丁也先试官方，失败再试自建镜像与内置公共镜像。不含 `{url}` 的模板不参与取清单。 |
+| 自动优选（默认） | 官方优先：先访问 github.com 的 Releases 页面取最新版本（不消耗 API 配额），失败或超时再走 api.github.com。官方都不可用时不回滚到旧版；配置了带 `{url}` 的 `UPDATE_MIRROR_URL` 时用它兜底，否则仅在显式开启 `UPDATE_PUBLIC_MIRRORS=1` 时才依次试内置公共镜像。任何来源返回的清单都必须先通过 Ed25519 验签。不含 `{url}` 的模板不参与取清单。 |
 | GitHub 直连 | 只走 github.com / api.github.com，绝不使用任何镜像，适合只信任官方地址的部署。 |
 | 镜像加速 | 配置了含 `{url}` 的 `UPDATE_MIRROR_URL` 时，清单与补丁只走该自建代理，不请求官方或内置公共镜像；配置的模板不含 `{url}` 时，先用官方线路取 tag 与清单，补丁只从自建镜像下载；未配置 `UPDATE_MIRROR_URL` 时，清单与补丁都只走内置公共镜像。 |
 
-内置公共镜像（v0.17.4 起，`UPDATE_PUBLIC_MIRRORS=0` 可关闭）依次为 `https://gh-proxy.com/`、`https://gh-proxy.org/`、`https://ghproxy.imciel.com/`，用于转发官方 `releases/latest/download/update-manifest.json` 与 release 归档。它们**不是官方的**，可用性不受本项目保证，也不应视为可信发布者；详见下方「OTA 信任链」。
+内置公共镜像依次为 `https://gh-proxy.com/`、`https://gh-proxy.org/`、`https://ghproxy.imciel.com/`，只转发官方 `releases/latest/download/update-manifest.json` 与 release 归档。它们**不是官方的**，可用性不受本项目保证。v0.18.0 起默认关闭，只有显式设置 `UPDATE_PUBLIC_MIRRORS=1` 才参与兜底，并且只接受通过内置发布者公钥验签的清单；详见下方「OTA 信任链」。
 
 ### 自动策略
 
@@ -265,13 +265,13 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 **检查更新 / 应用更新失败：`下载失败：HTTP 403`，或 `网页线路也失败：下载失败：fetch failed`**
 GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配额、优先取 Releases 页面的网页线路，github.com 或 release 资产也可能被当前网络出口拦截/超时。v0.17.4 起「自动优选」在官方网页与 API 都失败后，会依次尝试带 `{url}` 的自建镜像与内置公共镜像读取清单、下载补丁；也可以直接选「镜像加速」。若仍失败，可换时段重试、设置 `UPDATE_GITHUB_TOKEN` 提高 GitHub API 配额，或把 `UPDATE_MIRROR_URL` 指向你信任且支持 `{url}` 的加速服务。
 
-**旧版本（v0.15.0–v0.17.3）没有内置公共镜像。** 更新器属于引导层，不随 OTA 补丁下发，所以旧镜像仅靠点击 OTA 无法获得此修复；请先拉取一次新镜像（`docker compose pull && docker compose up -d`，NAS 用对应的「拉取镜像并重建容器」）。旧版暂时无法重建容器时，可配置 `UPDATE_GITHUB_TOKEN` 让 API 兜底通过（v0.16.2+ 才有 API 兜底，v0.15.x 请直接换新镜像）。
+**v0.18.0 起公共加速默认关闭并强制验签。** 引导层不随 OTA 补丁下发，旧镜像须先拉取一次新镜像（`docker compose pull && docker compose up -d`，NAS 用对应的「拉取镜像并重建容器」）才能得到签名校验与安全修复。临时直连困难可配置 `UPDATE_GITHUB_TOKEN` 让官方 API 兜底通过（v0.16.2+ 才有 API 兜底，v0.15.x 请直接换新镜像）。
 
 ### 边界
 
 - 只热更 `web/` 与 `server/` 运行代码，**不更新镜像、Node、ffmpeg、原生依赖或 `package.json`**；这类变更仍要发新镜像。
 - 引导层（`server/updater.mjs`、`server/start.mjs`）不可热更，保证任何坏补丁都能启动并回滚；更新器自身的修复只能通过拉取新镜像交付，不能靠 OTA 修改旧镜像。
-- 补丁不做代码签名；完整性校验不能证明发布者身份。官方 GitHub 优先，官方失败后的公共镜像回退属于可用性兜底，不是可信签名通道；严格部署请选「GitHub 直连」或 `UPDATE_PUBLIC_MIRRORS=0`。
+- 发布清单用 Ed25519 签名，镜像内置受信公钥（key id `hongguo-ota-2026-12`），默认所有来源（包括自建镜像和公共加速）都必须验签；缺少签名、算法/密钥不匹配、签名失败或任何清单字段被改都会拒绝更新。SHA-256 仍用于校验传输完整性与文件内容。私钥只存在 CI Secret `OTA_SIGNING_KEY`，不进入镜像或仓库。`UPDATE_ALLOW_UNSIGNED=1` 只供自建发布者明确选择无签名信任，公网部署不应开启。
 - 应用补丁后必须重启进程才会生效；`/health` 的 `update.available` 可用于外部监控。
 
 ## 配置
@@ -291,7 +291,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.17.2` |
+| 固定版本 | 镜像改成 `:0.18.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -305,8 +305,10 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | HOST | 0.0.0.0 | 监听地址 |
 | DATA_DIR | /app/data | 配置、用户源、缓存、账号库目录；必须可写并挂到宿主机 |
 | SOURCES_DIR | /app/sources/builtin | 内置源目录，镜像自带 |
-| TOKEN | 空 | 访问口令。设置后整站（页面与所有 /api/*）都需 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`，未带口令的页面请求只返回一张登录页；浏览器输入口令后会同步 `hg_access` Cookie 记住页面访问（仅整页 GET/HEAD 文档，刷新/新标签页不用重输；`/api/*` 仍只认 Authorization 头或 `?at=`，不认 Cookie）；未设置时整站公开，管理写接口与 /api/metrics 只接受内网来源 |
-| TRUST_PROXY | 空 | 1 时按 X-Forwarded-For 第一跳识别客户端 IP；只在可信反向代理后开启 |
+| TOKEN | 空 | 访问口令。设置后整站（页面与所有 /api/*）都需 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`，未带口令的页面请求只返回一张登录页；浏览器输入口令后会同步 `hg_access` Cookie 记住页面访问（仅整页 GET/HEAD 文档，刷新/新标签页不用重输；`/api/*` 仍只认 Authorization 头或 `?at=`，不认 Cookie）。未设置时只读浏览仍公开，但所有管理写接口与 /api/metrics 一律返回 PROTECTED，不再因来源是回环/私网而放行；需要使用源管理、缓存、更新等管理功能必须设置 TOKEN |
+| TRUST_PROXY | 空 | 仅设为 1/true/yes 时，且 TCP 对端命中显式 `TRUSTED_PROXIES`，才从 `X-Forwarded-For` 从右往左解析真实客户端。未配置受信代理时始终使用 TCP 对端地址，不默认信任私网，也不取 XFF 最左项 |
+| TRUSTED_PROXIES | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `172.18.0.0/16,127.0.0.1`）；仅在 `TRUST_PROXY=1` 时生效。应只列出你的实际代理地址，并让代理覆盖而非追加不可信的 XFF |
+| RATE_BUCKETS_MAX | 10000 | 登录/敏感接口限流键的桶容量上限；桶满时淘汰最旧的过期/空闲键，避免伪造大量地址使内存增长 |
 
 ### 解密缓存与日志
 
@@ -635,12 +637,14 @@ hongguo-web/
 ## 安全说明
 
 - **公网 / NAS 部署务必设置 TOKEN。** 设置后整站都要口令：未带口令的浏览器只会拿到一张登录页（不加载 app.js，连界面外壳和数据都不给），输入一次口令后写进 localStorage，并同步写一份 `hg_access` Cookie 供整页导航使用（`SameSite=Lax`，HTTPS 下加 `Secure`；仅用于页面文档，数据接口不认 Cookie），刷新、新标签页、重启浏览器都不必重输，多个标签页里其它页登录后切回会自动恢复；也可用 `?at=<口令>` 打开一次。升级 v0.17.2 后首次访问需重新输入一次口令以写入 Cookie。口令改错了入口在「账号 → 🔑 口令」，可改可清（会同步更新或删除 Cookie）。界面必需的静态资源（`style.css`、`app.js`、`vendor/hls.light.min.js`、图标、`manifest.webmanifest`）不受口令限制，只放行这些公开文件，`index.html` 与数据接口仍然要口令。
-- **未设 TOKEN 时**：源导入 / 删除 / 更新 / 自检 / 日志、清缓存、告警检查、/api/metrics 只接受内网来源；「切换当前源」是普通操作，不受此限制。
-- **反代**：只有确认前面是可信代理时才设 `TRUST_PROXY=1`，否则 X-Forwarded-For 可被伪造。
+- **未设 TOKEN 时**：只读浏览与播放公开；源导入 / 删除 / 更新 / 自检 / 日志、清缓存、告警检查、下载管理、更新应用/回滚/设置与 /api/metrics 一律拒绝（`PROTECTED`），回环、私网、Docker 网桥或伪造 XFF 都不能绕过；「切换当前源」是普通操作，不受此限制。
+- **管理写与 CSRF**：所有 `/api/*` 的 POST/PUT/PATCH/DELETE（包括不读请求体的动作与 `DELETE`）都要求 `Content-Type: application/json`；带 `Origin` 或 `Referer` 时必须与站点 Host 同源，`Sec-Fetch-Site: cross-site` 一律拒绝。命令行客户端须持有口令并设置 JSON Content-Type；浏览器界面已同步适配。
+- **反代与限流**：只在确认前面是受信反向代理时才设 `TRUST_PROXY=1`，并且必须用 `TRUSTED_PROXIES` 明确列出代理 IP/CIDR。解析从右往左跳过多层受信代理，遇到第一个非受信地址即为客户端，最左侧自报值不能改写真实限流键。
 - **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网；确有需要再分别打开 `ALLOW_PRIVATE_MEDIA` / `ALLOW_PRIVATE_FETCH`。
-- **JS 源沙箱**：每源独立 worker_threads，有内存与超时限制，拿不到 Node API；但源代码仍由你导入，请只安装可信来源。
+- **JS 源沙箱**：每源独立受限子进程（最小环境变量，不继承服务端口令；Node Permission Model 只读源目录并禁止子进程/Worker），另有 V8 堆上限、调用超时与原生内建捕获隔离；但源代码仍由你导入，请只安装可信来源。
+- **媒体代理**：上游返回 SVG / HTML / XHTML / XML 等可执行文档时，统一降级为 `application/octet-stream` + `Content-Disposition: attachment`、移除 CORS；全部代理响应带 `X-Content-Type-Options: nosniff` 和严格 CSP（`default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; sandbox`）。视频/音频/位图白名单与内置无脚本占位图仍正常显示。
 - **容器加固**：官方 compose 默认 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root。
-- **OTA 信任链**：热更新不做代码签名；完整性依赖清单与归档 SHA-256、文件白名单和语法校验，它们不能证明发布者身份。默认官方 GitHub 优先；自动优选在官方线路都失败后会回退到内置第三方公共加速（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com），这些代理能看到访问目标，也能替换清单（后续校验只能保证与代理给的清单一致）。只允许官方直连请选「GitHub 直连」或设 `UPDATE_PUBLIC_MIRRORS=0`；`UPDATE_MIRROR_URL` 与 `UPDATE_MANIFEST_URL` 只应指向你信任的地址。
+- **OTA 信任链**：更新清单必须带有效的 Ed25519 发布者签名，内置公钥验签后才信任摘要；归档、逐文件 SHA-256、大小、路径白名单和语法校验继续保留。默认只走官方 GitHub，不再自动回退第三方镜像；`UPDATE_PUBLIC_MIRRORS=1` 才启用公共加速，且它们只转发已签名官方资产、不能伪造受信清单。更新签名密钥由 CI Secret 管理，公开仓库只含公钥。
 
 ## 已知限制
 
@@ -658,7 +662,7 @@ hongguo-web/
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
 - **推荐页首次加载慢**：需抓四个榜单约 20 页（约 10 秒），结果缓存 10 分钟。
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
-- **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源线程，下次调用自动重启。
+- **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源子进程，下次调用自动重启。
 - **源自动更新**：只对 HTTPS 上游的用户 JS 源生效；内置源随镜像升级，不参与自动更新。
 - **OTA 不覆盖镜像**：只更新 web/server 运行代码；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
 - **OTA 需要重启**：应用补丁后进程必须重启才生效；默认 20 秒确认窗口内再次重启不会丢补丁，只有新版本进程在监听成功前就启动失败，才会在下次启动自动回滚。
@@ -668,6 +672,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.18.0**：安全与稳定性加固（对抗性审计 P0/P1 全量修复）。OTA 清单强制 Ed25519 验签、公共加速默认关闭；JS 源从线程改为最小权限子进程并隔离宿主内建对象；未设置 TOKEN 时管理写与指标接口一律拒绝，写接口强制 JSON 且校验同源；XFF 只由显式受信代理链解析并限制限流桶数量；媒体代理对 SVG/XML 等活跃内容强制作废为附件并统一 nosniff/严格 CSP；HLS 转码按同 key 原子占位、唯一目录和槽位幂等释放，准备/转码阶段取消与总超时在子进程退出后回收；官方取址按缓存代次隔离，失效/清缓存不再被旧在途结果回填。升级后请在部署中设置 `TOKEN` 才能使用管理功能；反向代理部署需配置 `TRUSTED_PROXIES`。
 - **v0.17.4**：修复 GitHub 官方线路被限流/网络不通时 OTA 无法下载的问题。官方网页与 API 都失败后，「自动优选」不再直接放弃，而是依次尝试内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）获取更新清单，再下载补丁并照常校验大小、SHA-256 与文件白名单；也可显式选择「镜像加速」。支持用 `UPDATE_MIRROR_URL` 的 `{url}` 模板优先走自建代理，`UPDATE_PUBLIC_MIRRORS=0` 可关闭内置公共镜像，「GitHub 直连」始终只走官方且不会回退代理。修复自定义模板含 `{asset}` 时资产名被重复拼接的问题；403/429 提示只在 api.github.com 时误报为 GitHub 限流。公共代理不在本项目控制之下，可能替换清单，严格要求官方来源的部署请保持直连；旧镜像不含新更新器，首次需拉取本镜像。selftest 503 assertions。
 - **v0.17.3**：修复 OTA 更新成功后在健康确认窗口内再次重启（NAS 看门狗/编排器拉起、手动重启等）被误判为启动失败、自动回滚到补丁前版本（0.15.0 镜像上即每次都要重新从 0.15.0 更新）的问题。补丁进程监听成功后立即持久化 `readyAt`；观察窗口内再次启动时直接确认上一条补丁生效，不再回滚；只有补丁进程在监听成功前崩溃退出才还原备份。该修复兼容旧镜像的引导层：运行层监听成功后若发现引导仍是不支持 `readyAt` 的旧版，会调用旧版公开的 `markHealthy()` 立即确认生效，并在监听后强制复查一次清除旧版残留的“可更新同一版本”提示，所以从旧镜像经 OTA 升级到本版也能一次修复（无需先重新拉镜像）；重新拉取 v0.17.3 镜像后则由新引导持久化 `readyAt`。同时修正生效/回滚/恢复出厂后更新可用状态未重算：已是最新版本时不再提示可更新，回滚后又能正常检测到新版。selftest 484 assertions。
 - **v0.17.2**：修复整站口令下刷新页面又要求输入、多个标签页要分别输入的问题（#26 #29）。页面访问口令会同步写入仅用于页面文档的 `hg_access` Cookie（`SameSite=Lax`，HTTPS 下加 `Secure`），刷新、新开标签页或重启浏览器后保持登录；`/api/*` 仍不认 Cookie，只认 `Authorization: Bearer` 或 `?at=`，清除或更换口令时同步删除/更新 Cookie。停在登录页的其它标签页会在口令登录成功后切回时自动重载进入，无需重复输入。升级后首次访问需重新输入一次口令以写入 Cookie。selftest 417 assertions。

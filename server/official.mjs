@@ -330,7 +330,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         : createSdkPlayback();
   const CACHE_MAX = Math.max(16, Number(process.env.HONGGUO_MODEL_CACHE_MAX || 512) || 512);
   // 写入统一走这里：刷新插入顺序 + 超上限时淘汰最旧，避免长期运行内存单调增长。
-  function remember(key, entry) {
+  function _remember(key, entry, token) {
+    // 旧一代请求（已被 invalidate / clearCache / force 取代或中止）不得回填任何值或失败缓存。
+    if (token && (!token.active || token.key !== key)) return false;
     cache.delete(key);
     cache.set(key, entry);
     while (cache.size > CACHE_MAX) {
@@ -338,8 +340,44 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       if (oldest === undefined || oldest === key) break;
       cache.delete(oldest);
     }
+    return true;
   }
-  const inflight = new Map(); // epId -> Promise（同一集并发请求只打一次上游）
+  // epId -> { token, task }（同一集并发请求合并；每次取址有独立代次与 AbortController）
+  const inflight = new Map();
+  let generationSeq = 0;
+  function abortError(reason) {
+    if (reason instanceof Error && reason.officialAborted) return reason;
+    const message = reason instanceof Error ? reason.message : (reason == null ? "官方取址已取消" : String(reason));
+    const error = new Error(message || "官方取址已取消");
+    error.name = "AbortError";
+    error.code = "OFFICIAL_ABORTED";
+    error.officialAborted = true;
+    return error;
+  }
+  function throwIfAborted(signal) {
+    if (signal && signal.aborted) throw abortError(signal.reason);
+  }
+  function raceAbort(promise, signal) {
+    if (!signal) return promise;
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) return reject(abortError(signal.reason));
+      let done = false;
+      const onAbort = () => { if (done) return; done = true; reject(abortError(signal.reason)); };
+      signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (value) => { if (done) return; done = true; signal.removeEventListener("abort", onAbort); resolve(value); },
+        (error) => { if (done) return; done = true; signal.removeEventListener("abort", onAbort); reject(error); }
+      );
+    });
+  }
+  function cancelInflight(key, reason) {
+    const running = inflight.get(key);
+    if (!running) return false;
+    inflight.delete(key);
+    running.token.active = false;
+    running.token.controller.abort(abortError(reason));
+    return true;
+  }
   // 设备身份（B3）：持久化 + 校验 + 节流轮换都交给 device.mjs，
   // 这里只负责「什么时候用旧身份、什么时候必须换」。
   // 身份仓库允许由调用方注入：搜索通道与播放通道必须共用同一份设备身份，
@@ -509,7 +547,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   //   - 身份默认复用 60 秒缓存；只有业务错误才换新身份，避免每次取址都注册；
   //   - 主机按 reading → b → hl → lf 回退；403/429/空正文进入全局冷却，不再打镜像；
   //   - 冷却期内直接跳过，由调用方继续 SDK/旧链或回落 360P。
-  async function currentAppRequest({ epId, host, identity }) {
+  async function currentAppRequest({ epId, host, identity, signal }) {
     const values = {
       ...CURRENT_APP_DEVICE,
       iid: String(identity.iid),
@@ -530,11 +568,13 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     const body = gzipSync(Buffer.from(payload, "utf8"));
     const base = "https://" + host + CURRENT_APP_PATH;
     const signed = signPlaybackV5({ base, values, body, now: Date.now() });
+    throwIfAborted(signal);
     stats.requests += 1;
     stats.signed += 1;
     let resp;
     try {
       resp = await axios.request({
+        signal,
         url: signed.url,
         method: "post",
         headers: {
@@ -553,7 +593,10 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         transformRequest: [(data) => data],
         validateStatus: () => true,
       });
+      // 自定义适配器/慢响应即使没理会 signal，晚到的旧响应也不得继续改写冷却或统计。
+      throwIfAborted(signal);
     } catch (error) {
+      throwIfAborted(signal);
       const wrapped = new Error("video_model 网络错误: " + String((error && error.message) || error).slice(0, 160));
       wrapped.code = "CURRENT_APP_TRANSIENT";
       throw wrapped;
@@ -590,6 +633,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   }
 
   async function currentAppFetch({ epId, options = {} } = {}) {
+    const signal = options.signal;
+    throwIfAborted(signal);
     // 官网兜底返回的 v1_ 字符串不是 App video_id，单集接口只接受纯数字 vid；直接跳过。
     if (!/^[1-9]\d{9,29}$/.test(String(epId))) {
       stats.currentAppSkipped = (stats.currentAppSkipped || 0) + 1;
@@ -603,13 +648,15 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       ? options.currentAppHosts
       : CURRENT_APP_HOSTS;
     let identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(signal);
     let rotated = false;
     let lastError = null;
     for (const host of hosts) {
       for (;;) {
         try {
-          return await currentAppRequest({ epId, host, identity });
+          return await currentAppRequest({ epId, host, identity, signal });
         } catch (error) {
+          throwIfAborted(signal);
           lastError = error;
           const code = error && error.code;
           if (code === "CURRENT_APP_RISK" || code === "CURRENT_APP_EMPTY") throw error;
@@ -631,7 +678,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
 
   // V5 签名取址：POST player/v1，body 为 gzip(payload)，签名头覆盖 query+body。
   async function v5Fetch({ epId, alternate = false, options = {} }) {
+    throwIfAborted(options.signal);
     const identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(options.signal);
     const payload = JSON.stringify({
       biz_param: { ...BIZ_PARAM, disable_video_relate_book: false },
       mixed_video_id_map: { 1004: [String(epId)] },
@@ -653,6 +702,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     stats.requests += 1;
     stats.signed += 1;
     const resp = await axios.request({
+      signal: options.signal,
       url: signed.url,
       method: "post",
       headers: {
@@ -670,6 +720,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       transformRequest: [(data) => data],
       validateStatus: () => true,
     });
+    throwIfAborted(options.signal);
     const label = alternate ? "player(v5-alt)" : "player(v5)";
     if (resp.status === 403 || resp.status === 429) {
       stats.empty += 1;
@@ -690,7 +741,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   // 与 V5 POST 的区别：method=GET、body=null（正文摘要按空串算）、不发 x-ss-stub / x-ss-req-ticket、
   // 不发 Content-Type/Content-Encoding；query 里带 video_id 等 video_tab 专属字段，走 73932 播放器档。
   async function v5TabFetch({ epId, options = {}, host } = {}) {
+    throwIfAborted(options.signal);
     const identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(options.signal);
     const base = host || (TAB_HOST + TAB_PATH);
     const signed = signPlaybackV5({
       base,
@@ -715,6 +768,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     stats.requests += 1;
     stats.signed += 1;
     const resp = await axios.request({
+      signal: options.signal,
       url: signed.url,
       method: "get",
       headers: { ...signed.headers, "User-Agent": UA, Accept: "application/json" },
@@ -724,6 +778,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       maxContentLength: Infinity,
       validateStatus: () => true,
     });
+    throwIfAborted(options.signal);
     if (resp.status === 403 || resp.status === 429) {
       stats.empty += 1;
       quietUntil = Date.now() + EMPTY_COOLDOWN;
@@ -745,6 +800,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   // query 用 currentApp 设备档（74732 / 7.4.7.32 / 25053RT47C / Android 16）。
   // 空正文/403 不写全局冷却：这个接口失败不代表单集 POST 也失败，必须保留 720P 兜底。
   async function currentAppTabFetch({ epId, options = {} } = {}) {
+    const signal = options.signal;
+    throwIfAborted(signal);
     if (!/^[1-9]\d{9,29}$/.test(String(epId))) return null;
     if (Date.now() < quietUntil) return null;
     const identity = await getPlayIdentity(Boolean(options.freshIdentity));
@@ -753,6 +810,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       : CURRENT_APP_TAB_HOSTS;
     let lastError = null;
     for (const host of hosts) {
+      throwIfAborted(signal);
       try {
         const signed = signPlaybackV5({
           base: "https://" + host + CURRENT_APP_TAB_PATH,
@@ -777,6 +835,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         stats.requests += 1;
         stats.signed += 1;
         const resp = await axios.request({
+          signal,
           url: signed.url,
           method: "get",
           headers: {
@@ -791,6 +850,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           maxContentLength: Infinity,
           validateStatus: () => true,
         });
+        throwIfAborted(signal);
         if (resp.status === 403 || resp.status === 429) {
           const error = new Error("video_tab(currentApp) HTTP " + resp.status + "（风控）");
           error.code = "CURRENT_APP_TAB_RISK";
@@ -809,6 +869,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         }
         return parseTabModel(text, epId);
       } catch (error) {
+        throwIfAborted(signal);
         lastError = error;
         const code = error && error.code;
         // 403/429 或空正文说明出口 IP 已被风控，换主机没有意义；网络/5xx 可以换路。
@@ -820,7 +881,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   }
 
   async function signedFetch({ epId, legacy, options = {} }) {
+    throwIfAborted(options.signal);
     const identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(options.signal);
     const ticket = typeof options.ticket === "number" ? options.ticket : Date.now();
     const ts = typeof options.ts === "number" ? options.ts : Math.floor(ticket / 1000);
     const req = signedRequest({
@@ -836,6 +899,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     stats.requests += 1;
     stats.signed += 1;
     const resp = await axios.request({
+      signal: options.signal,
       url: req.url,
       method: req.method,
       headers: req.headers,
@@ -848,6 +912,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       transformRequest: [(data) => data],
       validateStatus: () => true,
     });
+    throwIfAborted(options.signal);
     const label = legacy ? "model" : "video_tab";
     if (resp.status === 403 || resp.status === 429) {
       stats.empty += 1;
@@ -867,7 +932,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
 
   // ── 无签名兜底（只由 HONGGUO_OFFICIAL_UNSIGNED=1 触发，保留旧行为）─────────────
   async function requestTabUnsigned(epId, options = {}) {
+    throwIfAborted(options.signal);
     const id = await getPlainIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(options.signal);
     const ts = Math.floor(Date.now() / 1000);
     const query = buildQuery({
       ...TAB_DEVICE_PARAMS,
@@ -887,11 +954,13 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     });
     stats.requests += 1;
     const resp = await axios.get(TAB_HOST + TAB_PATH + "?" + query, {
+      signal: options.signal,
       headers: { "User-Agent": UA, Accept: "application/json; charset=utf-8,application/x-protobuf" },
       timeout: MODEL_TIMEOUT,
       responseType: "text",
       validateStatus: () => true,
     });
+    throwIfAborted(options.signal);
     const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
     if (resp.status !== 200) throw new Error("video_tab HTTP " + resp.status);
     if (!text.trim()) {
@@ -904,7 +973,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
 
   // preload 取址：无需签名，直接拿到完整 video_model（含 CENC 密钥信息）。
   // 失败（HTTP 非 200 / 空正文 / 结构不符）时抛错，由 runFetch 继续走 SDK / 旧签名链。
-  async function preloadFetch(epId) {
+  async function preloadFetch(epId, options = {}) {
+    throwIfAborted(options.signal);
     if (String(process.env.HONGGUO_PRELOAD || "1") === "0") throw new Error("preload 已禁用");
     const id = String(epId);
     if (!/^[1-9]\d{9,29}$/.test(id)) throw new Error("preload 只支持纯数字分集 id");
@@ -918,6 +988,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       stats.requests += 1;
       try {
         const resp = await axios.request({
+          signal: options.signal,
           url: host + PRELOAD_PATH + "?" + PRELOAD_QUERY,
           method: "post",
           headers: {
@@ -933,6 +1004,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           maxContentLength: Infinity,
           validateStatus: () => true,
         });
+        throwIfAborted(options.signal);
         if (resp.status !== 200) {
           lastError = new Error("preload HTTP " + resp.status);
           continue;
@@ -945,6 +1017,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         stats.preloadOk = (stats.preloadOk || 0) + 1;
         return parseModel(text, id);
       } catch (error) {
+        throwIfAborted(options.signal);
         lastError = error;
       }
     }
@@ -952,7 +1025,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   }
 
   async function requestModelUnsigned(epId, options = {}) {
+    throwIfAborted(options.signal);
     const id = await getPlainIdentity(Boolean(options.freshIdentity));
+    throwIfAborted(options.signal);
     const ts = Math.floor(Date.now() / 1000);
     const query = buildQuery({ ...DEVICE_PARAMS, device_id: id.device_id, iid: id.iid, ts: String(ts), _rticket: String(ts * 1000) });
     const body = JSON.stringify({
@@ -961,6 +1036,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     });
     stats.requests += 1;
     const resp = await axios.post(MODEL_HOST + MODEL_PATH + "?" + query, body, {
+      signal: options.signal,
       headers: {
         "User-Agent": UA,
         Accept: "application/json; charset=utf-8,application/x-protobuf",
@@ -970,6 +1046,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       responseType: "text",
       validateStatus: () => true,
     });
+    throwIfAborted(options.signal);
     const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
     if (resp.status !== 200) throw new Error("model HTTP " + resp.status);
     if (!text.trim()) {
@@ -993,15 +1070,22 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         cache.delete(key); // 已过期：顺手删掉，别把内存当垃圾场
       }
       const running = inflight.get(key);
-      if (running) return running;
+      if (running) return running.task;
+    } else {
+      // 强制刷新：旧一代仍在途的响应只能被丢弃，不能覆盖/回填新一代的结果。
+      cancelInflight(key, "取址已被新的强制刷新取代");
+      cache.delete(key);
     }
-    const task = runFetch(key, options);
-    inflight.set(key, task);
-    try {
-      return await task;
-    } finally {
-      if (inflight.get(key) === task) inflight.delete(key);
-    }
+    const token = { id: ++generationSeq, key, active: true, controller: new AbortController() };
+    const runOptions = { ...options, token, signal: token.controller.signal };
+    const entry = { token, task: null };
+    // 同步装入 inflight，再启动异步取址；同集非 force 调用只会 join 这个 entry。
+    entry.task = runFetch(key, runOptions).finally(() => {
+      token.active = false;
+      if (inflight.get(key) === entry) inflight.delete(key);
+    });
+    inflight.set(key, entry);
+    return entry.task;
   }
 
   // 取址顺序（v0.14.31 起）：preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链。
@@ -1009,6 +1093,13 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   // 并发合并：/api/play 和 /api/stream 常同时要同一集的 model，合并成一次上游请求，
   // 也避免「play 侧超时放弃、stream 侧又看到失败缓存」直接掉到 360P。
   async function runFetch(key, options = {}) {
+    const token = options.token || null;
+    const signal = options.signal;
+    const remember = (target, entry) => {
+      throwIfAborted(signal);
+      if (!_remember(target, entry, token)) throw abortError(signal ? signal.reason : "取址已被新请求取代");
+    };
+    throwIfAborted(signal);
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
     // 0.16.30 单集 video_model（currentApp 协议）。
@@ -1031,9 +1122,12 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       currentAppTried = true;
       try {
         const model = await currentAppFetch({ epId: key, options });
+        throwIfAborted(signal);
+        if (!model) return null;
         stats.currentAppOk = (stats.currentAppOk || 0) + 1;
         return model;
       } catch (error) {
+        throwIfAborted(signal);
         lastError = error;
         stats.currentAppFailed = (stats.currentAppFailed || 0) + 1;
         stats.lastCurrentAppError = String((error && error.message) || error).slice(0, 300);
@@ -1048,10 +1142,12 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       currentAppTabTried = true;
       try {
         const model = await currentAppTabFetch({ epId: key, options });
+        throwIfAborted(signal);
         if (!model) return null;
         stats.currentAppTabOk = (stats.currentAppTabOk || 0) + 1;
         return model;
       } catch (error) {
+        throwIfAborted(signal);
         stats.currentAppTabFailed = (stats.currentAppTabFailed || 0) + 1;
         stats.lastCurrentAppTabError = String((error && error.message) || error).slice(0, 300);
         return null;
@@ -1069,12 +1165,14 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
     //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / currentApp / 旧签名链。
     try {
-      const model = await preloadFetch(key);
+      const model = await preloadFetch(key, options);
+      throwIfAborted(signal);
       quietUntil = 0;
       remember(key, { time: Date.now(), value: model });
       stats.ok += 1;
       return model;
     } catch (error) {
+      throwIfAborted(signal);
       lastError = error;
       stats.preloadFailed = (stats.preloadFailed || 0) + 1;
       stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
@@ -1083,12 +1181,15 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
     if (plan.sdk && sdkPlayback) {
       try {
-        const model = await sdkPlayback.resolve(key);
+        // SDK 子进程接口不接受 signal：停止等待并禁止回填，晚到的结果会被丢弃。
+        const model = await raceAbort(Promise.resolve().then(() => sdkPlayback.resolve(key)), signal);
+        throwIfAborted(signal);
         quietUntil = 0;
         remember(key, { time: Date.now(), value: model });
         stats.ok += 1;
         return model;
       } catch (error) {
+        throwIfAborted(signal);
         lastError = error;
         stats.sdkFailed = (stats.sdkFailed || 0) + 1;
         stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
@@ -1121,9 +1222,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     const retriable = /空响应|错误码|缺少条目|没有 video_model|video_list/;
     if (unsigned) {
       const attempts = [
-        () => requestTabUnsigned(key),
-        () => requestTabUnsigned(key, { freshIdentity: true }),
-        () => requestModelUnsigned(key, { freshIdentity: true }),
+        () => requestTabUnsigned(key, options),
+        () => requestTabUnsigned(key, { ...options, freshIdentity: true }),
+        () => requestModelUnsigned(key, { ...options, freshIdentity: true }),
       ];
       for (const attempt of attempts) {
         try {
@@ -1132,6 +1233,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           stats.ok += 1;
           return model;
         } catch (error) {
+          throwIfAborted(signal);
           lastError = error;
           if (Date.now() < quietUntil) break;
           if (!retriable.test(String((error && error.message) || error))) break;
@@ -1155,6 +1257,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           stats.ok += 1;
           return model;
         } catch (error) {
+          throwIfAborted(signal);
           lastError = error;
           const message = String((error && error.message) || error);
           if (/风控|HTTP 403|HTTP 429/.test(message)) break;
@@ -1163,6 +1266,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         }
       }
     }
+    throwIfAborted(signal);
+    if (!lastError) lastError = new Error("官方取址失败");
     remember(key, { time: Date.now(), error: lastError });
     markError(lastError);
     throw lastError;
@@ -1254,6 +1359,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     invalidate(epId) {
       const key = String(epId);
       cache.delete(key);
+      // 在途旧请求立即中止并失去回填资格（即使底层 axios/SDK 晚些才结束）。
+      cancelInflight(key, "缓存已失效，旧取址作废");
       stats.invalidated += 1;
       return true;
     },
@@ -1262,6 +1369,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     clearCache() {
       const size = cache.size;
       cache.clear();
+      for (const key of Array.from(inflight.keys())) cancelInflight(key, "缓存已清空，旧取址作废");
       return size;
     },
     async info(epId, options = {}) {

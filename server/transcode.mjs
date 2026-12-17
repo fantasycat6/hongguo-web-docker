@@ -247,7 +247,16 @@ function annexB(buf, video) {
   return Buffer.concat(parts);
 }
 
-async function readAll(stream) {
+function throwIfAborted(signal) {
+  if (!signal || !signal.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const error = new Error(reason == null ? "转码任务已取消" : String(reason));
+  error.name = "AbortError";
+  throw error;
+}
+
+async function readAll(stream, signal) {
   const CH = 1024 * 1024;
   const total = Number(stream.total) || 0;
   if (!total) throw new Error("分片总长为 0");
@@ -255,8 +264,11 @@ async function readAll(stream) {
   const parts = [];
   const startedAt = Date.now();
   for (let off = 0; off < total; off += CH) {
+    throwIfAborted(signal);
     if (Date.now() - startedAt > READ_TIMEOUT_MS) throw fail("UPSTREAM_TIMEOUT", "拉取该集分片超时，已放弃转码");
     parts.push(await stream.chunk(off, Math.min(off + CH - 1, total - 1)));
+    // 超时/无人观看可能在一次分片下载期间发生：不再继续读取剩余分片。
+    throwIfAborted(signal);
   }
   // 注意：这里会把整集读进内存（峰值约 2×MAX_INPUT），默认上限已压到 64 MB，避免并发转码把进程撑爆。
   const buf = Buffer.concat(parts);
@@ -265,8 +277,9 @@ async function readAll(stream) {
 
 // 把已解密的整集 mp4 拆成「Annex B 视频 + 纯音频 mp4」并落到临时目录，供 ffmpeg 读取。
 // 旧的分片 MP4 直推和新的 HLS 转码共用这一段（两条路都要求同样的上游预处理）。
-export async function stageVvcInput(stream) {
-  const buf = await readAll(stream);
+export async function stageVvcInput(stream, signal) {
+  throwIfAborted(signal);
+  const buf = await readAll(stream, signal);
   const layout = analyse(buf);
   // hvc1 必须放行：红果的 VVC 流在 stsd 里写的就是 hvc1，按 4CC 判断会把真正需要转码的流挡在门外。
   if (!/^(vvc1|bv2C|hvc1)$/.test(layout.video.entry)) {
@@ -292,7 +305,8 @@ export async function stageVvcInput(stream) {
 // （够解析出 moov 即可）就启动 ffmpeg，用 stdin 把剩余字节顺序泵进去——不用等整集下载完。
 const HEAD_MAX = 8 * 1024 * 1024;
 
-export async function stageHevcStream(stream) {
+export async function stageHevcStream(stream, signal) {
+  throwIfAborted(signal);
   const CH = 1024 * 1024;
   const total = Number(stream.total) || 0;
   if (!total) throw new Error("分片总长为 0");
@@ -331,8 +345,10 @@ export async function stageHevcStream(stream) {
     return list;
   };
   while (got < total && got < HEAD_MAX) {
+    throwIfAborted(signal);
     const end = Math.min(got + CH - 1, total - 1);
     const part = await stream.chunk(got, end);
+    throwIfAborted(signal);
     parts.push(part);
     got += part.length;
     buf = Buffer.concat(parts);
@@ -364,7 +380,7 @@ export async function stageHevcStream(stream) {
 }
 
 // 把已读的 head 和剩余字节顺序写进 ffmpeg 的 stdin；ffmpeg 提前退出（EPIPE）时安静收场。
-export async function pumpHevcStream(child, staged) {
+export async function pumpHevcStream(child, staged, signal) {
   const stdin = child && child.stdin;
   if (!stdin) throw new Error("ffmpeg stdin 不可用");
   stdin.on("error", () => { /* ffmpeg 提前关管道的 EPIPE 噪音，忽略 */ });
@@ -376,12 +392,16 @@ export async function pumpHevcStream(child, staged) {
       stdin.write(data, (err) => (err ? reject(err) : resolve()));
     });
   try {
+    throwIfAborted(signal);
     if (staged.headLen) await write(staged.head);
     for (let off = staged.headLen; off < staged.total; off += CH) {
+      throwIfAborted(signal);
       const end = Math.min(off + CH - 1, staged.total - 1);
       const part = await staged.stream.chunk(off, end);
+      throwIfAborted(signal);
       await write(part);
     }
+    throwIfAborted(signal);
     if (!stdin.destroyed) stdin.end();
   } catch (error) {
     try { stdin.destroy(); } catch { /* 已关闭 */ }
@@ -391,8 +411,9 @@ export async function pumpHevcStream(child, staged) {
 
 // HEVC(hvc1) 档位：MP4 容器本身是标准的（moov/stbl 正常，ffmpeg 直接能读），
 // 不需要像 VVC 那样手工剥 NAL，只要把整集落盘后交给 ffmpeg 重编码成 H.264。
-export async function stageHevcInput(stream) {
-  const buf = await readAll(stream);
+export async function stageHevcInput(stream, signal) {
+  throwIfAborted(signal);
+  const buf = await readAll(stream, signal);
   const layout = analyse(buf);
   if (!/^(hvc1|hev1)$/.test(layout.video.entry)) {
     throw fail("CODEC_UNSUPPORTED", "该档位不是 HEVC，无需服务端转码");

@@ -8,7 +8,7 @@ import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } fr
 import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
-import { isPrivateHost } from "./net.mjs";
+import { BlockList, isIP } from "node:net";
 
 const MAX_BODY = 3 * 1024 * 1024;
 const MAX_PAGE_PARAM = 500; // 分页参数上限（与 catalog 的 MAX_PAGE=20 翻页硬上限不是一回事）
@@ -22,6 +22,13 @@ function sendJson(res, status, value, extraHeaders) {
   if (extraHeaders) Object.assign(headers, extraHeaders);
   res.writeHead(status, headers);
   res.end(JSON.stringify(value));
+}
+
+function requireJsonContentType(req) {
+  // JSON API 拒绝 text/plain / form-urlencoded 这类浏览器可跨站直接发送的
+  // simple request；对所有写接口统一生效（包括不读取请求体的 DELETE/动作接口）。
+  const type = String(req.headers && req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") throw fail("BAD_JSON", "Content-Type 必须为 application/json");
 }
 
 function readBody(req, limit = MAX_BODY) {
@@ -168,14 +175,10 @@ function sendLoginPage(req, res, url) {
   return undefined;
 }
 
-// 未设 TOKEN 的部署（本机自用最常见）不能让管理接口裸奔到公网：
-// 源导入会把脚本送进 vm 执行，等价于「谁能调谁就能跑代码」，因此这类写操作
-// 只允许内网/回环来源。Docker 端口映射后容器看到的对端是网桥地址（私有），不受影响。
-//
-// 例外：POST /api/sources/active 只是「选择当前源」（顶栏下拉框的普通操作），不执行任何
-// 脚本，因此不算管理写——否则未设 TOKEN 的公网反代部署下，前端一切源就被 403 拦掉。
-// 源导入/删除/更新/自检/日志这些会跑代码或改源包的接口仍然只对内网开放。
-// 下载任务会往数据卷写文件，未设 TOKEN 时同样只允许内网触发。
+// 源导入会把脚本送进子进程执行，等价于「谁能调谁就能跑代码」。管理写不能仅凭"
+// 来自回环/私网”放行：来源 IP 可被同网主机、反向代理配置或 XFF 伪造；默认无 TOKEN
+// 安装只提供浏览/播放等普通操作，管理写一律要求访问口令。这里列出必须受口令保护的范围，
+// 防止以后新增管理接口忘加认证。POST /api/sources/active 仅切换当前源，不是管理写。
 const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
 
 function isAdminWrite(pathname) {
@@ -191,23 +194,72 @@ function badMethod(allowed) {
 // 认证接口的内存滑动窗口限流：默认每个 IP 每分钟 10 次，降低口令爆破风险。
 const RATE_WINDOW = 60 * 1000;
 const RATE_MAX = 10;
+const RATE_BUCKETS_MAX = Math.max(1, Number.parseInt(process.env.RATE_BUCKETS_MAX || "10000", 10) || 10000);
 const rateBuckets = new Map();
-// 放在反向代理/网关后面时，remoteAddress 永远是代理地址，所有用户会挤进同一个
-// 限流桶（一个人试错就把全站锁住）。X-Forwarded-For 可以被任意伪造，所以默认不采信，
-// 只有部署者显式设置 TRUST_PROXY=1 才取第一跳。
+// 只有部署者显式设置 TRUST_PROXY=1 且 TRUSTED_PROXIES 列出实际代理地址/CIDR 时才解析
+// X-Forwarded-For。没有隐式的「私网都可信」：客户端可直连的私网地址不是可信代理。
 const TRUST_PROXY = /^(1|true|yes)$/i.test(String(process.env.TRUST_PROXY || ""));
-function clientIp(req) {
-  if (TRUST_PROXY) {
-    const first = String((req.headers && req.headers["x-forwarded-for"]) || "").split(",")[0].trim();
-    if (first) return first;
+export function rateLimitStats() { return { buckets: rateBuckets.size, limit: RATE_BUCKETS_MAX }; }
+function normalizeAddr(value) {
+  let s = String(value || "").trim();
+  if (s.startsWith("[") && s.includes("]")) s = s.slice(1, s.indexOf("]"));
+  if (/^::ffff:/i.test(s)) s = s.slice(7);
+  return s;
+}
+function trustedProxyList(raw) {
+  const list = new BlockList();
+  for (const entry of String(raw || "").split(",").map((x) => x.trim()).filter(Boolean)) {
+    try {
+      const cut = entry.indexOf("/");
+      const host = normalizeAddr(cut < 0 ? entry : entry.slice(0, cut));
+      const family = isIP(host);
+      if (!family) continue;
+      const type = family === 6 ? "ipv6" : "ipv4";
+      if (cut < 0) list.addAddress(host, type);
+      else {
+        const prefix = Number(entry.slice(cut + 1));
+        const bits = family === 6 ? 128 : 32;
+        if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) continue;
+        list.addSubnet(host, prefix, type);
+      }
+    } catch { /* 非法条目忽略，不扩大信任范围 */ }
   }
-  return (req.socket && req.socket.remoteAddress) || "unknown";
+  return list;
+}
+// 从右往左走代理链：只有前一跳确实是显式受信代理时才继续向左；遇到第一个非受信地址
+// 即真实客户端。无效条目立即停止。绝不信客户端最左边那段 X-Forwarded-For。
+export function resolveClientIp(remoteAddress, forwardedFor = "", options = {}) {
+  const peer = normalizeAddr(remoteAddress);
+  if (!peer) return "unknown";
+  const trust = options.trustProxy === undefined ? TRUST_PROXY : Boolean(options.trustProxy);
+  if (!trust) return peer;
+  const trusted = trustedProxyList(options.trustedProxies === undefined ? process.env.TRUSTED_PROXIES : options.trustedProxies);
+  const ptype = isIP(peer) === 6 ? "ipv6" : "ipv4";
+  if (!isIP(peer) || !trusted.check(peer, ptype)) return peer;
+  const chain = String(forwardedFor || "").split(",").map((x) => normalizeAddr(x)).filter(Boolean);
+  let addr = peer;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const hop = chain[i];
+    const family = isIP(hop);
+    if (!family) break;
+    const type = family === 6 ? "ipv6" : "ipv4";
+    addr = hop;
+    if (!trusted.check(hop, type)) break;
+  }
+  return addr;
+}
+function clientIp(req) {
+  return resolveClientIp(req.socket && req.socket.remoteAddress, req.headers && req.headers["x-forwarded-for"]);
 }
 function rateLimit(req) {
   const ip = clientIp(req);
   const now = Date.now();
   let bucket = rateBuckets.get(ip);
   if (!bucket || now - bucket.start >= RATE_WINDOW) {
+    if (!bucket && rateBuckets.size >= RATE_BUCKETS_MAX) {
+      for (const [key, value] of rateBuckets) if (now - value.start >= RATE_WINDOW) rateBuckets.delete(key);
+      while (rateBuckets.size >= RATE_BUCKETS_MAX) rateBuckets.delete(rateBuckets.keys().next().value);
+    }
     bucket = { start: now, count: 0 };
     rateBuckets.set(ip, bucket);
   }
@@ -216,9 +268,6 @@ function rateLimit(req) {
     const error = fail("RATE_LIMITED", "尝试过于频繁，请稍后再试");
     error.retryAfter = Math.ceil((bucket.start + RATE_WINDOW - now) / 1000);
     throw error;
-  }
-  if (rateBuckets.size > 10000) {
-    for (const [key, value] of rateBuckets) if (now - value.start >= RATE_WINDOW) rateBuckets.delete(key);
   }
 }
 
@@ -674,6 +723,25 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     const json = (status, value) => sendJson(res, status, value);
     const ctx = { req, res, url, q: url.searchParams, json, params: [] };
 
+    // 写接口做同源校验：浏览器对跨站 POST/PUT/DELETE 会带 Origin（旧客户端至少带 Referer
+    // 或 Sec-Fetch-Site）。所有写接口强制 JSON；命令行客户端仍须持有访问口令。
+    if (url.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+      requireJsonContentType(req);
+      const host = String(req.headers.host || "");
+      const origin = String(req.headers.origin || "");
+      let originHost = "";
+      if (origin) {
+        try { originHost = new URL(origin).host; } catch { throw fail("BAD_INPUT", "Origin 无效"); }
+        if (!host || originHost !== host) throw fail("PROTECTED", "跨站写请求已被拒绝");
+      }
+      const site = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+      if (site === "cross-site") throw fail("PROTECTED", "跨站写请求已被拒绝");
+      const referer = String(req.headers.referer || "");
+      if (!origin && referer) {
+        try { if (new URL(referer).host !== host) throw fail("PROTECTED", "跨站写请求已被拒绝"); } catch (e) { if (e && e.code) throw e; }
+      }
+    }
+
     // 口令保护整站：数据接口与页面外壳都要口令，只有 /health（容器健康检查）和界面必需的
     // 静态资源（isPublicAsset：css/js/图标/字体/webmanifest）放行。
     // 未带口令的 GET 给一张登录页，而不是让陌生人拿到界面外壳再一路 401。
@@ -690,21 +758,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       return sendLoginPage(req, res, url);
     }
 
-    // 没有口令时，管理写接口与 /api/metrics 只对内网开放（见 ADMIN_WRITE 注释）。
-    // 反代部署下 remoteAddress 恒为代理私网地址，不能据此判内网：未声明信任代理却带
-    // X-Forwarded-For 的请求一律按外网处理，避免「公网经反代调用管理接口」。
+    // 来源 IP 不是身份凭据。未设置访问口令时，管理写与 /api/metrics 一律拒绝；
+    // 即使请求来自回环/私网、来自受信代理或伪造 X-Forwarded-For 也不能放行。
     if (!token && url.pathname.startsWith("/api/")) {
       const isWrite = !["GET", "HEAD"].includes(req.method) && isAdminWrite(url.pathname);
       const isSensitiveRead = url.pathname === "/api/metrics";
       if (isWrite || isSensitiveRead) {
-        // 未声明信任代理却带 X-Forwarded-For：无法判定真实来源，直接按外网处理。
-        // 注意不能把 ip 置空再交给 isPrivateHost —— 空主机名会被判为内网，等于放行。
-        if (!TRUST_PROXY && req.headers["x-forwarded-for"]) {
-          throw fail("PROTECTED", "对外网开放的管理接口需要先设置 TOKEN 环境变量");
-        }
-        if (!isPrivateHost(clientIp(req))) {
-          throw fail("PROTECTED", "对外网开放的管理接口需要先设置 TOKEN 环境变量");
-        }
+        throw fail("PROTECTED", "管理操作需要访问口令：请设置 TOKEN 环境变量后重试");
       }
     }
 

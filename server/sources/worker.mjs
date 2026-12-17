@@ -1,9 +1,8 @@
-import { parentPort, workerData } from "node:worker_threads";
 import vm from "node:vm";
 import { htmlShim } from "./shims.js";
 
-const sourceCode = String((workerData && workerData.code) || "");
-const sourceFile = String((workerData && workerData.file) || "source.js");
+let sourceCode = "";
+let sourceFile = "source.js";
 
 let activeContext = null;
 let nextFetchId = 1;
@@ -11,7 +10,7 @@ let runtimeReady = false;
 const pendingFetches = new Map();
 
 function send(message) {
-  try { parentPort.postMessage(message); } catch {}
+  try { if (process.connected) process.send(message); } catch {}
 }
 
 function sendLog(line) {
@@ -187,11 +186,22 @@ function createBridge(deps) {
   const encoderStore = new WeakMap();
   const decoderStore = new WeakMap();
 
+  // 捕获本 realm 的原生构造器与原型方法，之后源脚本改写全局对象也偷不到宿主返回值。
+  // 逐字节复制，不调用可被改写的 Uint8Array.from / 静态方法，也不把宿主视图带进 realm。
+  const NativeUint8Array = Uint8Array;
+  const NativeArrayBuffer = ArrayBuffer;
+  function copyHostBytes(source) {
+    const length = source && typeof source.length === "number" ? source.length : 0;
+    const copy = new NativeUint8Array(length);
+    for (let index = 0; index < length; index += 1) copy[index] = source[index];
+    return copy;
+  }
+
   class TextEncoder {
     constructor() { encoderStore.set(this, new HostTextEncoder()); }
     get encoding() { return "utf-8"; }
     encode(input) {
-      try { return Uint8Array.from(encoderStore.get(this).encode(String(input))); }
+      try { return copyHostBytes(encoderStore.get(this).encode(String(input))); }
       catch (error) { throw new Error(String((error && error.message) || error)); }
     }
   }
@@ -208,8 +218,8 @@ function createBridge(deps) {
       try {
         if (input === undefined) return decoderStore.get(this).decode();
         let buffer;
-        if (input instanceof ArrayBuffer) buffer = input;
-        else if (ArrayBuffer.isView(input)) buffer = input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+        if (input instanceof NativeArrayBuffer) buffer = input;
+        else if (NativeArrayBuffer.isView(input)) buffer = NativeArrayBuffer.prototype.slice.call(input.buffer, input.byteOffset, input.byteOffset + input.byteLength);
         else throw new TypeError("TextDecoder.decode 参数必须是 ArrayBuffer 或 TypedArray");
         return decoderStore.get(this).decode(buffer, options);
       } catch (error) {
@@ -270,7 +280,7 @@ function createBridge(deps) {
       failure.code = aborted ? "TIMEOUT" : "HTTP_0";
       throw failure;
     }
-    const bytes = result && result.bytes ? new Uint8Array(result.bytes) : new Uint8Array(0);
+    const bytes = result && result.bytes ? copyHostBytes(result.bytes) : new NativeUint8Array(0);
     const text = String((result && result.text) || "");
     const responseHeaders = {};
     if (result && result.headers) {
@@ -380,8 +390,15 @@ function buildContext() {
   return context;
 }
 
-parentPort.on("message", function (message) {
+process.on("message", function (message) {
   if (!message || typeof message !== "object") return;
+  if (message.type === "boot") {
+    if (runtimeReady || activeContext) return;
+    sourceCode = String(message.code || "");
+    sourceFile = String(message.file || "source.js");
+    boot();
+    return;
+  }
   if (message.type === "fetch-result") {
     const pending = pendingFetches.get(message.id);
     if (!pending) return;
@@ -445,5 +462,3 @@ process.on("uncaughtException", function (error) {
   if (runtimeReady) send({ type: "crash", error: serializeError(error) });
   else send({ type: "load-error", error: serializeError(error) });
 });
-
-boot();

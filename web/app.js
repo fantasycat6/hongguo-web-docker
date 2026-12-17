@@ -259,7 +259,7 @@
   function putJson(path, body) {
     return request(path, null, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   }
-  function deleteJson(path) { return request(path, null, { method: 'DELETE' }); }
+  function deleteJson(path) { return request(path, null, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } }); }
 
   // 顶部版本标识：从 /health 读取服务端实际版本，避免前端硬编码与镜像版本脱节。
   // 同时记住首次拿到的版本：PWA 窗口常驻时 app.js 不会自动更新，回到前台再比对，

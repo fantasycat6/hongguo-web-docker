@@ -1,4 +1,6 @@
-import { Worker } from "node:worker_threads";
+import { fork } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { fail } from "../errors.mjs";
 import { safeFetch, PRIVATE_FETCH_ALLOWED } from "../net.mjs";
 
@@ -18,6 +20,17 @@ const WORKER_OLD_MB = Math.max(32, Number(process.env.SOURCE_WORKER_MAX_OLD_MB) 
 const WORKER_YOUNG_MB = Math.max(8, Number(process.env.SOURCE_WORKER_MAX_YOUNG_MB) || 16);
 const WORKER_STACK_MB = Math.max(2, Number(process.env.SOURCE_WORKER_STACK_MB) || 4);
 const WORKER_URL = new URL("./worker.mjs", import.meta.url);
+const WORKER_ENTRY = fileURLToPath(WORKER_URL);
+const WORKER_SOURCE_DIR = path.dirname(WORKER_ENTRY);
+
+// 子进程只拿到运行源所需的最小环境，绝不下传管理令牌、更新令牌或部署配置。
+function workerEnv() {
+  const env = { NODE_ENV: process.env.NODE_ENV || "production" };
+  for (const key of ["SystemRoot", "SYSTEMROOT", "TZ"]) {
+    if (typeof process.env[key] === "string" && process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
 
 export function parseMeta(code) {
   const id = RE_SPIDER_ID.exec(code) || RE_ID.exec(code);
@@ -78,8 +91,9 @@ async function performFetch(payload) {
   };
 }
 
-// 每个源一个独立 worker_threads isolate：模块级状态（缓存、会话）在多次调用之间保留。
-// 主线程只通过消息通道执行 fetch/返回结果；源本身拿不到主进程的 require/process/文件系统。
+// 每个源一个独立子进程（Node Permission Model）：模块级状态（缓存、会话）在多次调用之间保留。
+// 即使 JS 沙箱被绕过，子进程也只能读取 server/sources 下的运行层代码，无法读数据目录、
+// 环境凭据或创建子进程；主进程仅通过 IPC 执行 fetch/返回结果。
 export class SourceRuntime {
   constructor({ code, meta, file }) {
     this.code = code;
@@ -114,18 +128,22 @@ export class SourceRuntime {
     this.terminateWorker();
     let worker;
     try {
-      worker = new Worker(WORKER_URL, {
-        workerData: { code: this.code, file: this.file },
-        resourceLimits: {
-          maxOldGenerationSizeMb: WORKER_OLD_MB,
-          maxYoungGenerationSizeMb: WORKER_YOUNG_MB,
-          stackSizeMb: WORKER_STACK_MB,
-        },
+      worker = fork(WORKER_ENTRY, [], {
+        execArgv: [
+          "--permission",
+          "--allow-fs-read=" + WORKER_SOURCE_DIR,
+          "--max-old-space-size=" + WORKER_OLD_MB,
+          "--max-semi-space-size=" + WORKER_YOUNG_MB,
+        ],
+        env: workerEnv(),
+        serialization: "advanced",
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
     } catch (error) {
       return Promise.reject(fail("SOURCE_LOAD", "源运行时创建失败: " + String((error && error.message) || error)));
     }
     worker.unref();
+    try { if (worker.channel && typeof worker.channel.unref === "function") worker.channel.unref(); } catch {}
     this.worker = worker;
     this.readyState = "starting";
 
@@ -167,7 +185,7 @@ export class SourceRuntime {
           }
           this.failPending(failure);
           // 运行期异常后该 isolate 状态不可信，直接回收，避免留下半死进程。
-          try { const pending = worker.terminate(); if (pending && typeof pending.catch === "function") pending.catch(() => {}); } catch {}
+          try { worker.kill(); } catch {}
           return;
         }
         if (message.type === "fetch") { this.handleFetch(message); return; }
@@ -200,6 +218,13 @@ export class SourceRuntime {
           this.failPending(fail("SOURCE_CRASH", "源进程异常退出: " + code));
         }
       });
+      try {
+        worker.send({ type: "boot", code: this.code, file: this.file }, (error) => {
+          if (error) finish(fail("SOURCE_LOAD", "源脚本加载失败: " + String((error && error.message) || error)));
+        });
+      } catch (error) {
+        finish(fail("SOURCE_LOAD", "源脚本加载失败: " + String((error && error.message) || error)));
+      }
     });
   }
 
@@ -207,14 +232,14 @@ export class SourceRuntime {
     const worker = this.worker;
     performFetch(message.payload).then(
       (result) => {
-        try { if (worker && this.worker === worker) worker.postMessage({ type: "fetch-result", id: message.id, ok: true, result: result }); } catch {}
+        try { if (worker && this.worker === worker) worker.send({ type: "fetch-result", id: message.id, ok: true, result: result }); } catch {}
       },
       (error) => {
         const failure = {
           code: (error && error.code) || "HTTP_0",
           message: String((error && error.message) || "网络请求失败"),
         };
-        try { if (worker && this.worker === worker) worker.postMessage({ type: "fetch-result", id: message.id, ok: false, error: failure }); } catch {}
+        try { if (worker && this.worker === worker) worker.send({ type: "fetch-result", id: message.id, ok: false, error: failure }); } catch {}
       },
     );
   }
@@ -252,10 +277,7 @@ export class SourceRuntime {
     this.readyState = "dead";
     if (!worker) return;
     try { worker.removeAllListeners(); } catch {}
-    try {
-      const pending = worker.terminate();
-      if (pending && typeof pending.catch === "function") pending.catch(() => {});
-    } catch {}
+    try { worker.kill(); } catch {}
   }
 
   async call(method, args = [], timeoutMs = 40000) {
@@ -278,7 +300,7 @@ export class SourceRuntime {
       }, timeoutMs);
       this.pendingCalls.set(id, { resolve: resolve, reject: reject, timer: timer, method: method, started: started });
       try {
-        worker.postMessage({ type: "invoke", id: id, method: method, args: args });
+        worker.send({ type: "invoke", id: id, method: method, args: args });
       } catch (error) {
         clearTimeout(timer);
         this.pendingCalls.delete(id);

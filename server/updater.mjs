@@ -15,14 +15,14 @@ import { fileURLToPath } from "node:url";
 //   1) 默认不自动更新（mode=notify），只有显式选择 idle/realtime 才会自动应用；
 //   2) 补丁只能改 web/ 与 server/ 下的运行时代码，绝不碰 package.json / node_modules / data；
 //   3) updater.mjs 与 start.mjs 自身不参与热更新——它们负责回滚，坏了就没有恢复手段；
-//   4) 不做代码签名；官方线路优先，失败后可回退公共 GitHub 加速镜像（第三方仅转发，可关闭），
-//      清单与归档的校验和、路径、语法检查始终必须一致。
+//   4) 清单必须通过内置 Ed25519 公钥验签；公共加速镜像默认关闭，仅用于转发已签名的官方资产。
+//      哈希/路径/语法检查仍执行，但只有签名才是发布者信任根。
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, "..");
 const MANIFEST_NAME = "update-manifest.json";
-// 仅转发官方 GitHub Release 资产的公共加速前缀。第三方仍能看到访问目标，且能替换清单内容，
-// 因此官方线路优先、github 模式完全禁用；可用 UPDATE_PUBLIC_MIRRORS=0 关闭这些兜底线路。
+// 公共加速前缀只能转发官方资产；清单必须通过内置公钥验签，第三方无法凭自造清单/归档获信。
+// 默认关闭（历史行为是默认开启），需要时显式 UPDATE_PUBLIC_MIRRORS=1。
 const PUBLIC_UPDATE_MIRROR_PREFIXES = [
   "https://gh-proxy.com/",
   "https://gh-proxy.org/",
@@ -33,6 +33,8 @@ const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const MAX_FILES = 1000;
 const SCHEMA = 1;
+export const UPDATE_SIGNING_KEY_ID = "hongguo-ota-2026-12";
+export const UPDATE_SIGNING_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3EivKM642hvG2DvQNu5Xn/Dppud6yBoVJsh4QUBnLYA=\n-----END PUBLIC KEY-----\n";
 const OUTER = "hongguo-web";
 const BOOTSTRAP_FILES = new Set(["server/updater.mjs", "server/start.mjs"]);
 const UPDATABLE_EXT = /\.(?:mjs|cjs|js|json|html|css|svg|png|jpe?g|webp|ico|woff2?|map|webmanifest)$/i;
@@ -283,6 +285,40 @@ export function validateManifest(input) {
   };
 }
 
+// 签名覆盖除 signature 外的全部清单字段；键按字典序规范化为 UTF-8 JSON，
+// 避免不同 JSON 序列化/键顺序让同一份清单产生不同签名。
+function canonicalJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+export function manifestSigningPayload(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw err("UPDATE_BAD_MANIFEST", "更新清单不是 JSON 对象");
+  const copy = { ...input };
+  delete copy.signature;
+  return Buffer.from(canonicalJson(copy), "utf8");
+}
+export function signManifest(manifest, privateKeyPem, keyId = UPDATE_SIGNING_KEY_ID) {
+  const copy = { ...manifest };
+  delete copy.signature;
+  const value = crypto.sign(null, manifestSigningPayload(copy), crypto.createPrivateKey(privateKeyPem)).toString("base64");
+  return { ...copy, signature: { alg: "ed25519", keyId, value } };
+}
+export function verifyManifestSignature(input, publicKeyPem = UPDATE_SIGNING_PUBLIC_KEY) {
+  const sig = input && input.signature;
+  if (!sig || typeof sig !== "object") throw err("UPDATE_BAD_MANIFEST", "更新清单缺少发布者签名");
+  if (sig.alg !== "ed25519" || sig.keyId !== UPDATE_SIGNING_KEY_ID) throw err("UPDATE_BAD_MANIFEST", "更新清单签名算法或密钥不受信任");
+  if (typeof sig.value !== "string" || !/^[A-Za-z0-9+/=]{40,256}$/.test(sig.value)) throw err("UPDATE_BAD_MANIFEST", "更新清单签名格式无效");
+  let ok = false;
+  try {
+    ok = crypto.verify(null, manifestSigningPayload(input), crypto.createPublicKey(publicKeyPem), Buffer.from(sig.value, "base64"));
+  } catch { ok = false; }
+  if (!ok) throw err("UPDATE_BAD_MANIFEST", "更新清单签名校验失败：不是受信任发布者签名的清单");
+  return true;
+}
+
 // ---------------------------------------------------------------- helpers
 
 export function listPayloadFiles(appRoot) {
@@ -374,7 +410,9 @@ export function createUpdater(options = {}) {
   const repo = String(env.UPDATE_REPO || "").trim();
   const manifestUrl = String(env.UPDATE_MANIFEST_URL || "").trim();
   const mirrorUrl = String(env.UPDATE_MIRROR_URL || "").trim();
-  const publicMirrorsEnabled = String(env.UPDATE_PUBLIC_MIRRORS || "1").trim() !== "0";
+  const publicMirrorsEnabled = String(env.UPDATE_PUBLIC_MIRRORS || "0").trim() === "1";
+  const allowUnsigned = String(env.UPDATE_ALLOW_UNSIGNED || "0").trim() === "1";
+  const manifestPublicKey = options.publicKey || UPDATE_SIGNING_PUBLIC_KEY;
   const githubToken = String(env.UPDATE_GITHUB_TOKEN || "").trim();
   const autoEnabled = String(env.UPDATE_AUTO || "1") !== "0";
   const factoryDir = path.resolve(env.UPDATE_FACTORY_DIR || path.join(updatesDir, "factory"));
@@ -439,7 +477,18 @@ export function createUpdater(options = {}) {
       return { ok: false, streams: 0, transcodes: 0, hls: 0, reason: "无法确认播放/转码状态：" + String(error.message || error) };
     }
   }
-  function isBusy() { return ["preparing", "downloading", "verifying", "applying", "restarting"].includes(job.phase); }
+  // P1-01：单写者。所有会 await 的变更操作进入前必须同步领取 token；令牌在操作结束前一直持有。
+  // 仅看 job.phase 不足以互斥（checking 原先不在列表、check/apply 在首个 await 前还有窗口）。
+  let activeKind = "";
+  let opSeq = 0;
+  let tickInFlight = false;
+  function isBusy() { return Boolean(activeKind) || ["checking", "preparing", "downloading", "verifying", "applying", "restarting"].includes(job.phase); }
+  function beginOp(kind) {
+    if (activeKind || isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    activeKind = kind;
+    return ++opSeq;
+  }
+  function endOp(token) { if (token === opSeq) activeKind = ""; }
   function setJob(patch) { job = { ...job, ...patch }; }
   // 是否真有比当前生效版本更新的补丁：不能只看上次检查时写下的 available，
   // 生效/回滚/恢复出厂都会改变当前版本，旧标志会把同一版本当成可更新，或让回滚后检测不到新版。
@@ -568,6 +617,13 @@ export function createUpdater(options = {}) {
   // 家用宽带/NAS 常在共享出口 IP 上被别的用户打满，直接返回 403，导致「检查更新失败」。
   // 因此优先用 https://github.com/<repo>/releases/latest 的 302 Location 取最新 tag，再按约定
   // 从 /releases/download/<tag>/ 下载清单与补丁；API 仅作为兜底（可取到发布时间与备注）。
+  function trustedManifest(json) {
+    const manifest = validateManifest(json);
+    if (json && json.signature !== undefined) verifyManifestSignature(json, manifestPublicKey);
+    else if (!allowUnsigned) throw err("UPDATE_BAD_MANIFEST", "更新清单缺少发布者签名，已拒绝不可信来源（自建源可显式设置 UPDATE_ALLOW_UNSIGNED=1）");
+    return manifest;
+  }
+
   async function resolveReleaseViaWeb() {
     const latestUrl = "https://github.com/" + repo + "/releases/latest";
     const headers = { "user-agent": "hongguo-web-updater/1", accept: "text/html,*/*" };
@@ -591,7 +647,7 @@ export function createUpdater(options = {}) {
     let json;
     try { json = JSON.parse(raw.toString("utf8")); }
     catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-    const manifest = validateManifest(json);
+    const manifest = trustedManifest(json);
     const archiveUrl = manifest.archive.url || new URL(encodeURIComponent(manifest.archive.name), base).href;
     return {
       manifest,
@@ -624,7 +680,7 @@ export function createUpdater(options = {}) {
         let json;
         try { json = JSON.parse(raw.toString("utf8")); }
         catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-        const manifest = validateManifest(json);
+        const manifest = trustedManifest(json);
         const tag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
         const archiveUrl = officialArchiveBase(tag) + encodeURIComponent(manifest.archive.name);
         log("release_resolved", { via: target.custom ? "custom_mirror" : "public_mirror", mirror: target.name, tag });
@@ -660,7 +716,7 @@ export function createUpdater(options = {}) {
     let manifestJson;
     try { manifestJson = JSON.parse(manifestRaw.toString("utf8")); }
     catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-    const manifest = validateManifest(manifestJson);
+    const manifest = trustedManifest(manifestJson);
     const archiveAsset = assets.find((a) => a && a.name === manifest.archive.name);
     const archiveUrl = (archiveAsset && archiveAsset.browser_download_url) || new URL(manifest.archive.name, manifestAsset.browser_download_url).href;
     return {
@@ -679,7 +735,7 @@ export function createUpdater(options = {}) {
       let json;
       try { json = JSON.parse(raw.toString("utf8")); }
       catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-      const manifest = validateManifest(json);
+      const manifest = trustedManifest(json);
       const base = new URL(manifestUrl);
       const archiveUrl = manifest.archive.url
         ? new URL(manifest.archive.url, base).href
@@ -716,14 +772,9 @@ export function createUpdater(options = {}) {
     }
     throw err("UPDATE_DOWNLOAD", officialError, apiError);
   }
-  async function check(opts = {}) {
-    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
-    if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+  // 调用方必须已持有更新操作令牌；供 check 与 applyNow 的“先检查再应用”共用，禁止外部直接调用。
+  async function checkInternal(opts = {}) {
     const force = Boolean(opts.force);
-    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
-    if (!force && lastAt && now() - lastAt < 60 * 1000 && state.lastCheck.latest) {
-      return { ok: true, current: effectiveVersion(), latest: publicLatest(), available: Boolean(publicLatest().available), cached: true };
-    }
     setJob({ phase: "checking", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "正在检查更新", error: "" });
     try {
       const found = await resolveRelease();
@@ -754,6 +805,19 @@ export function createUpdater(options = {}) {
       log("check_failed", { message: lastError });
       throw error;
     }
+  }
+
+  async function check(opts = {}) {
+    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+    const force = Boolean(opts.force);
+    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
+    if (!force && lastAt && now() - lastAt < 60 * 1000 && state.lastCheck.latest) {
+      return { ok: true, current: effectiveVersion(), latest: publicLatest(), available: Boolean(publicLatest().available), cached: true };
+    }
+    const token = beginOp("check");
+    try { return await checkInternal(opts); }
+    finally { endOp(token); }
   }
 
   function ensureFactory() {
@@ -868,13 +932,17 @@ export function createUpdater(options = {}) {
     setJob({ progress: received, total: received });
   }
 
-  async function applyNow() {
+  function acquireApply() {
     if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源");
     if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认，暂不能再次更新");
     if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    return beginOp("apply");
+  }
+  // 令牌在进入时同步领取，并跨越 check 与下载/写入全程；其他 check/apply/rollback/tick 都不能插入。
+  async function runApply(token) {
     try {
       // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
-      if (!release || !latestAvailable()) await check({ force: true });
+      if (!release || !latestAvailable()) await checkInternal({ force: true });
       setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
       const found = release;
       if (!found || !latestAvailable()) {
@@ -955,13 +1023,17 @@ export function createUpdater(options = {}) {
       }
       log("apply_failed", { message: lastError });
       throw error;
-    }
+    } finally { endOp(token); }
+  }
+
+  async function applyNow() {
+    const token = acquireApply();
+    return runApply(token);
   }
 
   function startApply() {
-    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
-    if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认");
-    const promise = applyNow();
+    const token = acquireApply();
+    const promise = runApply(token);
     promise.catch(() => {});
     return { ok: true, started: true };
   }
@@ -1119,20 +1191,23 @@ export function createUpdater(options = {}) {
   }
 
   async function tick() {
-    if (!configured() || !autoEnabled || isBusy() || pending || restartRequired) return;
-    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
-    const due = !lastAt || now() - lastAt >= settings.checkIntervalMinutes * 60 * 1000;
-    if (!due) return;
-    try { await check({ force: false }); } catch (error) { log("auto_check_failed", { message: String(error.message || error) }); return; }
-    const available = latestAvailable();
-    if (!available) return;
-    if (settings.mode === "notify" || settings.mode === "off") return;
-    const info = safe();
-    if (!info.ok) { log("auto_skip_busy", info); return; }
-    if (settings.mode === "idle" && !inWindow()) { log("auto_skip_window", { hour: new Date().getHours() }); return; }
-    try { startApply(); } catch (error) { log("auto_apply_failed", { message: String(error.message || error) }); }
+    if (tickInFlight) return;
+    tickInFlight = true;
+    try {
+      if (!configured() || !autoEnabled || isBusy() || pending || restartRequired) return;
+      const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
+      const due = !lastAt || now() - lastAt >= settings.checkIntervalMinutes * 60 * 1000;
+      if (!due) return;
+      try { await check({ force: false }); } catch (error) { log("auto_check_failed", { message: String(error.message || error) }); return; }
+      const available = latestAvailable();
+      if (!available) return;
+      if (settings.mode === "notify" || settings.mode === "off") return;
+      const info = safe();
+      if (!info.ok) { log("auto_skip_busy", info); return; }
+      if (settings.mode === "idle" && !inWindow()) { log("auto_skip_window", { hour: new Date().getHours() }); return; }
+      try { startApply(); } catch (error) { log("auto_apply_failed", { message: String(error.message || error) }); }
+    } finally { tickInFlight = false; }
   }
-
   function startScheduler() {
     if (!autoEnabled || schedulerTimer) return;
     schedulerTimer = setInterval(() => { tick().catch(() => {}); }, 60 * 1000);
@@ -1175,6 +1250,7 @@ export function createUpdater(options = {}) {
     markHealthy,
     startScheduler,
     stopScheduler,
+    tick,
     updateSettings,
     setRestartHandler,
     setSafeHandler,

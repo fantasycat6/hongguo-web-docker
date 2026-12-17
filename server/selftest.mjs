@@ -49,6 +49,8 @@ import {
   listPayloadFiles,
   normalizeSettings,
   validateManifest,
+  signManifest,
+  verifyManifestSignature,
 } from "./updater.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1232,7 +1234,7 @@ section("OTA GitHub 网页线路（API 403 限流兜底）");
     dataDir: path.join(appRoot, "data"),
     baseVersion: "0.14.0",
     logger: (line) => logs.push(line),
-    env: { UPDATE_REPO: repo },
+    env: { UPDATE_REPO: repo, UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl,
   });
@@ -1266,7 +1268,7 @@ section("OTA GitHub 网页线路（API 403 限流兜底）");
     dataDir: path.join(appRoot2, "data"),
     baseVersion: "0.14.0",
     logger: () => {},
-    env: { UPDATE_REPO: repo },
+    env: { UPDATE_REPO: repo, UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl: badFetch,
   });
@@ -1312,7 +1314,7 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
   };
   const makeUpdater = (root, fetchImpl, env = {}) => createUpdater({
     appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
-    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env },
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1", UPDATE_PUBLIC_MIRRORS: "1", ...env },
   });
 
   // 自动优选：官方网页失败、API 403。第一面镜像清单 502；第二面清单成功但归档校验失败；第三面归档成功。
@@ -1358,7 +1360,7 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
     try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
     eq(failure, null, "镜像加速仅用公共镜像完成更新", failure && failure.message);
     ok(calls.length === 2 && calls[0] === prefixes[0] + alias && calls[1] === prefixes[0] + archiveUrl, "镜像加速清单与归档均不走官方");
-    ok(updater.status().mirror && updater.status().mirrorPublic, "默认启用公共镜像并在状态中可见");
+    ok(updater.status().mirror && updater.status().mirrorPublic, "显式启用后公共镜像在状态中可见");
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 
@@ -1432,6 +1434,125 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
     ok(calls.length === 2 && calls[0] === customAlias && calls[1] === customArchive, "镜像加速优先且仅使用自建镜像");
     await fsp.rm(tmp, { recursive: true, force: true });
   }
+}
+
+section("OTA 清单发布者签名与安全默认值（P0-02）");
+
+{
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const publicPem = publicKey.export({ type: "spki", format: "pem" });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-sig-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root, "web", "app.js"), "old");
+  const buf = Buffer.from("console.log('new');");
+  const gz = buildTarGz([{ path: "web/app.js", data: buf }], { mtime: 1700000000 });
+  const base = { schema: 1, app: "hongguo-web", version: "0.18.0", releasedAt: "2026-12-17T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.18.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(buf).digest("hex"), size: buf.length }] };
+  const signed = signManifest(base, privatePem);
+  eq(verifyManifestSignature(signed, publicPem), true, "发布者私钥签名的清单通过内置验签");
+  throwsWith(() => verifyManifestSignature({ ...signed, version: "0.18.1" }, publicPem), /签名校验失败/, "清单版本被篡改后验签失败");
+  throwsWith(() => verifyManifestSignature({ ...base }, publicPem), /缺少发布者签名/, "未签名清单不能被验签");
+  const repo = "kid941005/hongguo-web";
+  const official = "https://github.com/" + repo;
+  const alias = official + "/releases/latest/download/update-manifest.json";
+  const archiveUrl = official + "/releases/download/v0.18.0/" + base.archive.name;
+  const make = (fetchImpl, env = {}, pub = publicPem) => createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
+    publicKey: pub, env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env } });
+  let offlineCalls = 0;
+  const offline = make(async () => { offlineCalls++; throw new Error("offline"); });
+  eq(offline.status().mirrorPublic, false, "公共镜像默认关闭，不再无签名信任第三方代理");
+  eq(offline.status().mirror, false, "默认不启用任何镜像线路");
+  let offErr = null; try { await offline.check({ force: true }); } catch (e) { offErr = e; }
+  ok(offErr && offlineCalls === 2, "默认只请求官方网页与 API，两条均失败也不回退公共镜像");
+
+  const unsignedCalls = [];
+  const unsignedUpdater = make(async (url) => { unsignedCalls.push(String(url)); if (url === "https://gh-proxy.com/" + alias) return new Response(JSON.stringify(base), { status: 200 }); if (url === official + "/releases/latest" || String(url).includes("api.github.com")) throw new Error("offline"); throw new Error("unexpected " + url); }, { UPDATE_PUBLIC_MIRRORS: "1" });
+  let unsignedErr = null; try { await unsignedUpdater.check({ force: true }); } catch (e) { unsignedErr = e; }
+  ok(unsignedErr && /缺少发布者签名/.test(unsignedErr.message), "显式开启公共镜像后仍拒绝未签名或被替换的清单");
+
+  const calls = [];
+  const good = make(async (url) => {
+    calls.push(String(url));
+    if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+    if (String(url).includes("api.github.com")) return new Response("{}", { status: 403 });
+    if (url === "https://gh-proxy.com/" + alias) return new Response(JSON.stringify(signed), { status: 200 });
+    if (url === archiveUrl) return new Response(gz, { status: 200 });
+    throw new Error("unexpected " + url);
+  }, { UPDATE_PUBLIC_MIRRORS: "1" });
+  let fail = null; try { await good.check({ force: true }); await good.applyNow(); } catch (e) { fail = e; }
+  eq(fail, null, "显式开启后，带有效 Ed25519 签名的公共镜像清单可升级", fail && fail.message);
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('new');", "验签通过后才下载并应用归档");
+  await fsp.rm(tmp, { recursive: true, force: true });
+}
+
+section("OTA 并发互斥与单写者令牌（P1-01）");
+
+{
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-race-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root, "web", "app.js"), "console.log('old');");
+  const nextBuf = Buffer.from("console.log('new');");
+  const gz = buildTarGz([{ path: "web/app.js", data: nextBuf }], { mtime: 1700000000 });
+  const manifest = { schema: 1, app: "hongguo-web", version: "0.18.0", releasedAt: "2026-12-17T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.18.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(nextBuf).digest("hex"), size: nextBuf.length }] };
+  const repo = "kid941005/hongguo-web";
+  const official = "https://github.com/" + repo;
+  let unblockResolve; const resolveGate = new Promise((r) => { unblockResolve = r; });
+  let unblockArchive; const archiveGate = new Promise((r) => { unblockArchive = r; });
+  let resolveCalls = 0; let archiveCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u === official + "/releases/latest") { resolveCalls++; await resolveGate; return new Response(null, { status: 302, headers: { location: official + "/releases/tag/v0.18.0" } }); }
+    if (u === official + "/releases/download/v0.18.0/update-manifest.json") return new Response(JSON.stringify(manifest), { status: 200 });
+    if (u === official + "/releases/download/v0.18.0/" + manifest.archive.name) { archiveCalls++; await archiveGate; return new Response(gz, { status: 200 }); }
+    throw new Error("unexpected url " + u);
+  };
+  let clock = Date.now();
+  const updater = createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl, now: () => clock,
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1" } });
+  const first = updater.check({ force: true });
+  let e = null; try { await updater.check({ force: true }); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "检查进行中第二次检查被互斥拒绝");
+  e = null; try { updater.startApply(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "检查未完成时不能抢先开始应用");
+  eq(updater.job.phase, "checking", "被拒绝的请求不会覆盖正在执行的检查阶段");
+  eq(resolveCalls, 1, "并发检查只发出一次发布查询");
+  unblockResolve();
+  const checked = await first;
+  eq(checked.available, true, "首个检查正常完成并发现新版本");
+
+  updater.updateSettings({ mode: "notify" });
+  clock += 24 * 60 * 60 * 1000;
+  const tickPromise = updater.tick(); // 自动检查正在等待网络
+  await updater.tick(); // 第二次调度因 in-flight latch 直接返回
+  eq(resolveCalls, 2, "调度 tick 重入被 in-flight 闭锁拦截，不重复查询");
+  unblockResolve();
+  await tickPromise; // 等 tick 退出；notify 模式不自动应用，但 release 已缓存
+  updater.startApply();
+  eq(updater.job.phase, "downloading", "应用令牌同步领取后立即进入下载阶段");
+  eq(archiveCalls, 1, "首次应用只启动一个下载");
+  e = null; try { updater.startApply(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "下载中第二次 startApply 被互斥拒绝");
+  e = null; try { await updater.applyNow(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "下载中直接调用 applyNow 被互斥拒绝");
+  e = null; try { await updater.check({ force: true }); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "应用期间 check 不能覆盖 job 或 release");
+  e = null; try { await updater.restoreFactory("FACTORY_RESET"); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "应用期间 restoreFactory 被互斥拒绝");
+  eq(archiveCalls, 1, "所有被拒绝的操作没有触发额外下载");
+  unblockArchive();
+  let state = updater.status();
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline && !["restart_required", "restarting", "error"].includes(state.job.phase)) { await new Promise((r) => setTimeout(r, 20)); state = updater.status(); }
+  eq(state.job.error, "", "首个应用在竞争者全部被拒绝后完整成功");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('new');", "并发拒绝未破坏补丁写入结果");
+  eq(archiveCalls, 1, "下载全程只有一次归档请求");
+  await fsp.rm(tmp, { recursive: true, force: true });
 }
 
 section("下载模块接线");
@@ -1759,7 +1880,7 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
     dataDir: ctx.dataDir,
     baseVersion: BASE,
     logger: (line) => logs.push(line),
-    env: { UPDATE_REPO: repo, UPDATE_FACTORY_DIR: ctx.factoryDir, UPDATE_HEALTHY_DELAY_SECONDS: "3", UPDATE_RESTART: "0" },
+    env: { UPDATE_REPO: repo, UPDATE_FACTORY_DIR: ctx.factoryDir, UPDATE_HEALTHY_DELAY_SECONDS: "3", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl: fetchImpl || (async (url) => { throw new Error("unexpected url " + String(url)); }),
   });
